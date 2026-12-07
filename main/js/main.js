@@ -1,0 +1,1089 @@
+/**
+ * main.js
+ * 入口：动画集网格（收藏 + demo/ 各文件夹）+ 预览弹窗。
+ *
+ * 网格里的每一格用 `<集>/<名字>` 作为唯一 key —— 收藏里的文件名和 demo 里的可能重名，
+ * 用 key 才不会互相顶掉。
+ */
+
+import { LottiePlayer } from './lottie-player.js';
+import { FileLoader } from './file-loader.js';
+import { Controls } from './controls.js';
+
+const $ = (id) => document.getElementById(id);
+const DEMO_ROOT = '../demo';
+const SETS_URL = `${DEMO_ROOT}/manifest.json`;
+const COLLECT_BASE = 'collect'; // 相对 /main/，实际就是 main/collect
+const COLLECT_API = '/api/collect';
+const COPY_API = '/api/copy';
+const MAX_CELLS = 64;
+const CELL_FPS = 30;
+
+/* ═══════════════ 提示条 ═══════════════ */
+const toastEl = $('toast');
+const toastText = $('toast-text');
+const toastIcon = toastEl.querySelector('.toast__icon use');
+let toastTimer = 0;
+
+function toast(message, kind = 'info') {
+  toastText.textContent = message;
+  toastEl.dataset.kind = kind;
+  toastIcon.setAttribute('href', kind === 'error' ? '#i-alert' : '#i-info');
+  toastEl.classList.add('is-on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('is-on'), 2600);
+}
+
+/* ═══════════════ 主题 ═══════════════ */
+const themeBtn = $('theme-btn');
+
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  try { localStorage.setItem('lp-theme', theme); } catch { /* 隐私模式忽略 */ }
+  const toLight = theme !== 'light';
+  const label = toLight ? '切换到白天' : '切换到黑夜';
+  themeBtn.title = label;
+  themeBtn.setAttribute('aria-label', label);
+}
+
+setTheme(document.documentElement.dataset.theme);
+
+/* ═══════════════ 收藏（服务端复制文件） ═══════════════ */
+async function fetchCollect() {
+  try {
+    const res = await fetch(COLLECT_API, { cache: 'no-store' });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return (data.items || []).map((item) => ({
+      ...item,
+      s: 'collect',
+      base: COLLECT_BASE,
+      p: `main/collect/${item.n}.json`,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/* ═══════════════ 动画集网格 ═══════════════ */
+class Gallery {
+  #root = $('gallery');
+  #chips = $('chips');
+  #empty = $('gallery-empty');
+  #sheet = $('sheet');
+  #onPick;
+
+  #sets = [];
+  #items = [];
+  #collected = new Set();
+  #byKey = new Map();
+  #byName = new Map();
+  #cells = new Map();
+  #playing = new Map();
+  #pending = [];
+  #observer;
+  #raf = 0;
+  #lastTick = 0;
+  #pausedAt = 0;
+  #running = true;
+  #active = '';
+  #filter = { set: 'collect', query: '' };
+
+  constructor({ onPick }) {
+    this.#onPick = onPick;
+    this.#observer = new IntersectionObserver((entries) => this.#onIntersect(entries), {
+      root: this.#sheet,
+      rootMargin: '320px 0px',
+    });
+    this.#root.addEventListener('click', (e) => {
+      const cell = e.target.closest('.cell');
+      if (cell) this.#onPick(cell.dataset.key);
+    });
+    this.#chips.addEventListener('click', (e) => {
+      const chip = e.target.closest('.chip');
+      if (!chip || chip.dataset.set === this.#filter.set) return;
+      this.setSet(chip.dataset.set);
+    });
+  }
+
+  get items() { return this.#items; }
+
+  get filtered() {
+    const q = this.#filter.query.trim().toLowerCase();
+    if (q) return this.#items.filter((item) => item.n.toLowerCase().includes(q));
+    return this.#items.filter((item) => item.s === this.#filter.set);
+  }
+
+  /** 搜索建议：全局匹配，前缀优先 */
+  suggest(query, limit = 8) {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const hit = this.#items.filter((item) => item.n.toLowerCase().includes(q));
+    hit.sort((a, b) => {
+      const pa = a.n.toLowerCase().startsWith(q) ? 0 : 1;
+      const pb = b.n.toLowerCase().startsWith(q) ? 0 : 1;
+      return pa - pb || a.n.localeCompare(b.n);
+    });
+    return hit.slice(0, limit);
+  }
+
+  /** 读 demo/manifest.json + 各集明细 + 收藏列表 */
+  get sets() { return this.#sets; }
+
+  /** 拉一遍全部分集与收藏，返回还没写进实例的数据 */
+  async #fetchAll() {
+    const index = await (await fetch(SETS_URL, { cache: 'no-store' })).json();
+    const demoItems = [];
+    const demoSets = [];
+    for (const set of index.sets || []) {
+      try {
+        const manifest = await (await fetch(`${DEMO_ROOT}/${set.dir}/manifest.json`)).json();
+        demoSets.push({ id: set.dir, label: set.label || set.dir, count: manifest.count });
+        manifest.items.forEach((item) =>
+          demoItems.push({
+            ...item,
+            s: set.dir,
+            base: `${DEMO_ROOT}/${set.dir}`,
+            p: `demo/${set.dir}/${item.n}.json`,
+          })
+        );
+      } catch {
+        console.warn('动画集读取失败:', set.dir);
+      }
+    }
+    const collectItems = await fetchCollect();
+    return { demoSets, demoItems, collectItems };
+  }
+
+  /** 默认分集：优先上次选的，否则选动画最多的那一集 */
+  #defaultSet(demoSets) {
+    let saved = '';
+    try { saved = localStorage.getItem('lp-set') || ''; } catch { /* 忽略 */ }
+    if (saved && (saved === 'collect' || demoSets.some((s) => s.id === saved))) return saved;
+
+    const biggest = [...demoSets].sort((a, b) => b.count - a.count || a.id.localeCompare(b.id))[0];
+    return biggest?.id ?? 'collect';
+  }
+
+  /** 写入数据并重建网格 */
+  #commit({ demoSets, demoItems, collectItems }) {
+    this.#collected = new Set(collectItems.map((item) => item.n));
+    this.#sets = [{ id: 'collect', label: '收藏', count: collectItems.length }, ...demoSets];
+    this.#items = [...demoItems, ...collectItems];
+    this.#index();
+    $('library-count').textContent = String(this.#items.length);
+    $('empty').hidden = true;
+    this.#renderChips();
+    this.#renderAll();
+  }
+
+  async mount() {
+    let data;
+    try {
+      data = await this.#fetchAll();
+    } catch {
+      return false;
+    }
+    if (!data.demoItems.length) return false;
+    this.#filter.set = this.#defaultSet(data.demoSets);
+    this.#commit(data);
+    return true;
+  }
+
+  /** 索引变动后重新拉取，保留当前分集与滚动位置 */
+  async refresh() {
+    const data = await this.#fetchAll();
+    if (!data.demoItems.length) return;
+    const keep = this.#filter.set;
+    if (!this.#sets.some((s) => s.id === keep)) {
+      this.#filter.set = this.#defaultSet(data.demoSets);
+    }
+    const scroll = this.#sheet.scrollTop;
+    this.#commit(data);
+    this.applyFilter();
+    this.#sheet.scrollTop = scroll;
+  }
+
+  #index() {
+    this.#byKey = new Map(this.#items.map((item) => [`${item.s}/${item.n}`, item]));
+    this.#byName = new Map();
+    // 同名时 demo 优先，深链只认名字也能落到原文件
+    this.#items.forEach((item) => {
+      if (!this.#byName.has(item.n)) this.#byName.set(item.n, item);
+    });
+  }
+
+  #renderChips() {
+    this.#chips.innerHTML = this.#sets
+      .map(
+        (s) =>
+          `<button class="chip${s.id === this.#filter.set ? ' is-on' : ''}" data-set="${s.id}" role="tab" aria-selected="${s.id === this.#filter.set}">${s.label}<span>${s.count}</span></button>`
+      )
+      .join('');
+  }
+
+  setSet(id) {
+    this.#filter.set = id;
+    try { localStorage.setItem('lp-set', id); } catch { /* 隐私模式忽略 */ }
+    this.#chips.querySelectorAll('.chip').forEach((el) => {
+      const on = el.dataset.set === id;
+      el.classList.toggle('is-on', on);
+      el.setAttribute('aria-selected', String(on));
+    });
+    this.applyFilter();
+  }
+
+  #renderAll() {
+    this.#resetCells();
+    const frag = document.createDocumentFragment();
+    this.#items.forEach((item, i) => {
+      const key = `${item.s}/${item.n}`;
+      const cell = document.createElement('button');
+      cell.className = 'cell';
+      cell.dataset.key = key;
+      cell.dataset.name = item.n;
+      cell.dataset.set = item.s;
+      cell.setAttribute('role', 'option');
+      cell.setAttribute('aria-selected', 'false');
+      cell.title = `${item.p} · ${item.w}×${item.h} · ${item.d}s`;
+      cell.style.animationDelay = `${Math.min(i, 40) * 5}ms`;
+      // 在 _ 后插入 <wbr>，长名字优先在词根处折行
+      const label = item.n.replace(/_/g, '_<wbr>');
+      cell.innerHTML = `<span class="cell__box"><span class="thumb"></span></span><span class="cell__name">${label}</span>`;
+      this.#cells.set(key, cell);
+      frag.append(cell);
+    });
+    this.#root.append(frag);
+    this.#cells.forEach((cell) => this.#observer.observe(cell.querySelector('.cell__box')));
+  }
+
+  #resetCells() {
+    this.#observer.disconnect();
+    this.#pending = [];
+    [...this.#playing.keys()].forEach((key) => this.#release(key));
+    this.#root.innerHTML = '';
+    this.#cells.clear();
+    this.#active = '';
+  }
+
+  /** 收藏后重新拉一遍收藏列表并重建网格 */
+  async reload() {
+    const collectItems = await fetchCollect();
+    this.#collected = new Set(collectItems.map((item) => item.n));
+    this.#sets[0].count = collectItems.length;
+    this.#items = [...this.#items.filter((item) => item.s !== 'collect'), ...collectItems];
+    this.#index();
+
+    const chip = this.#chips.querySelector('.chip[data-set="collect"] span');
+    if (chip) chip.textContent = String(collectItems.length);
+
+    this.#renderAll();
+    this.applyFilter();
+  }
+
+  setQuery(query) {
+    this.#filter.query = query;
+    this.applyFilter();
+  }
+
+  applyFilter() {
+    const list = this.filtered;
+    const visible = new Set(list.map((item) => `${item.s}/${item.n}`));
+    this.#cells.forEach((cell, key) => { cell.hidden = !visible.has(key); });
+
+    const query = this.#filter.query.trim();
+    this.#empty.hidden = list.length > 0;
+    this.#empty.textContent =
+      this.#filter.set === 'collect' && !query
+        ? '收藏还是空的：在任意动画上右键 → 收藏'
+        : '没有匹配的动画';
+
+    this.#sheet.scrollTop = 0;
+  }
+
+  find(name) { return this.#byName.get(name); }
+  isCollected(name) { return this.#collected.has(name); }
+  findByKey(key) { return this.#byKey.get(key); }
+  keyOf(item) { return item ? `${item.s}/${item.n}` : ''; }
+
+  setActive(key, { scroll = true } = {}) {
+    if (this.#active === key) return;
+    const prev = this.#cells.get(this.#active);
+    prev?.classList.remove('is-active');
+    prev?.setAttribute('aria-selected', 'false');
+
+    const cell = this.#cells.get(key);
+    cell?.classList.add('is-active');
+    cell?.setAttribute('aria-selected', 'true');
+    this.#active = key;
+
+    if (cell?.hidden) {
+      this.#filter = { set: cell.dataset.set, query: '' };
+      $('search').value = '';
+      this.setSet(cell.dataset.set);
+    }
+    if (scroll) cell?.scrollIntoView({ block: 'nearest' });
+  }
+
+  clearActive() {
+    if (!this.#active) return;
+    this.#cells.get(this.#active)?.classList.remove('is-active');
+    this.#active = '';
+  }
+
+  /** 弹窗打开时省电 / 切主题前停帧 */
+  setRunning(on) {
+    if (this.#running === on) return;
+    this.#running = on;
+
+    if (!on) {
+      this.#pausedAt = performance.now();
+      if (this.#raf) cancelAnimationFrame(this.#raf);
+      this.#raf = 0;
+      return;
+    }
+    const gap = this.#pausedAt ? performance.now() - this.#pausedAt : 0;
+    this.#playing.forEach((entry) => { entry.t0 += gap; });
+    this.#pausedAt = 0;
+    this.#run();
+  }
+
+  /* ── 懒加载：进视口才建实例，滚出即销毁 ── */
+  #onIntersect(entries) {
+    entries.forEach((entry) => {
+      const cell = entry.target.closest('.cell');
+      if (!cell) return;
+      if (entry.isIntersecting) this.#acquire(cell);
+      else this.#release(cell.dataset.key);
+    });
+  }
+
+  #acquire(cell) {
+    const key = cell.dataset.key;
+    if (this.#playing.has(key) || this.#pending.some((p) => p.key === key)) return;
+    if (this.#playing.size >= MAX_CELLS) {
+      this.#pending.push({ key, cell });
+      return;
+    }
+    this.#create(cell);
+  }
+
+  #create(cell) {
+    const key = cell.dataset.key;
+    const item = this.#byKey.get(key);
+    const holder = cell.querySelector('.thumb');
+    if (!item || !holder || !window.lottie) return;
+
+    const box = Math.max(24, (cell.querySelector('.cell__box').clientWidth || 100) - 16);
+    const ratio = item.h ? item.w / item.h : 1;
+    holder.style.width = `${(ratio >= 1 ? box : box * ratio).toFixed(1)}px`;
+    holder.style.height = `${(ratio >= 1 ? box / ratio : box).toFixed(1)}px`;
+
+    try {
+      const anim = window.lottie.loadAnimation({
+        container: holder,
+        renderer: 'svg',
+        loop: false,
+        autoplay: false,
+        path: `${item.base}/${item.n}.json`,
+        rendererSettings: { preserveAspectRatio: 'xMidYMid meet', progressiveLoad: true },
+      });
+      const entry = { anim, t0: performance.now(), ready: false };
+      this.#playing.set(key, entry);
+
+      const settle = () => {
+        anim.removeEventListener('loaded', settle);
+        anim.removeEventListener('DOMLoaded', settle);
+        if (anim.isDestroyed) return;
+        entry.ready = true;
+        entry.t0 = performance.now();
+        this.#run();
+      };
+      anim.addEventListener('loaded', settle);
+      anim.addEventListener('DOMLoaded', settle);
+      anim.addEventListener('error', () => this.#release(key));
+    } catch {
+      this.#release(key);
+    }
+  }
+
+  #release(key) {
+    this.#pending = this.#pending.filter((p) => p.key !== key);
+    const entry = this.#playing.get(key);
+    if (!entry) return;
+    try {
+      if (!entry.anim.isDestroyed) entry.anim.destroy();
+    } catch { /* noop */ }
+    this.#playing.delete(key);
+    this.#drain();
+  }
+
+  #drain() {
+    if (!this.#running) return;
+    while (this.#pending.length && this.#playing.size < MAX_CELLS) {
+      const next = this.#pending.shift();
+      if (next.cell.isConnected && !next.cell.hidden) this.#create(next.cell);
+    }
+  }
+
+  /** 一个 rAF 驱动全部网格动画，30fps 手动步进 —— 几十格同屏也不卡 */
+  #run() {
+    if (this.#raf || !this.#running || this.#playing.size === 0) return;
+
+    this.#lastTick = 0;
+    const tick = (now) => {
+      this.#raf = 0;
+      if (!this.#running || this.#playing.size === 0) return;
+      if (now - this.#lastTick >= 1000 / CELL_FPS) {
+        this.#lastTick = now;
+        this.#playing.forEach((entry) => {
+          if (!entry.ready || entry.anim.isDestroyed) return;
+          const total = entry.anim.totalFrames || 1;
+          const fps = entry.anim.frameRate || 60;
+          const frame = (((now - entry.t0) / 1000) * fps) % total;
+          entry.anim.goToAndStop(frame, true);
+        });
+      }
+      this.#raf = requestAnimationFrame(tick);
+    };
+    this.#raf = requestAnimationFrame(tick);
+  }
+}
+
+/* ═══════════════ 装配 ═══════════════ */
+const modal = $('modal');
+const stage = $('stage');
+const frame = $('stage-frame');
+const player = new LottiePlayer($('player'));
+const loader = new FileLoader({ input: $('file-input') });
+
+const controls = new Controls({
+  player,
+  stage,
+  els: {
+    play: $('play'),
+    prev: $('prev'),
+    next: $('next'),
+    seek: $('seek'),
+    timeCur: $('time-cur'),
+    timeTotal: $('time-total'),
+    speed: $('speed'),
+    loop: $('loop'),
+    swatches: $('swatches'),
+    bgColor: $('bg-color'),
+    fit: $('fit'),
+    transport: $('transport'),
+    metaName: $('meta-name'),
+    metaPath: $('meta-path'),
+    metaStats: $('meta-stats'),
+    stage,
+  },
+});
+
+const gallery = new Gallery({ onPick: (key) => openModal(key) });
+
+/* ── 弹窗 + 历史路由 ── */
+let currentKey = '';
+let currentName = '';
+
+const parseHash = () => {
+  const m = location.hash.match(/^#\/(.+)$/);
+  return m ? decodeURIComponent(m[1]) : '';
+};
+
+function showModalUI() {
+  if (!modal.hidden) return;
+  modal.hidden = false;
+  gallery.setRunning(false);
+  $('viewer-close').focus({ preventScroll: true });
+}
+
+function hideModalUI() {
+  if (modal.hidden) return;
+  modal.hidden = true;
+  player.destroy();
+  controls.setDisabled(true);
+  gallery.setRunning(true);
+  document.title = 'Lottie Preview';
+  document.querySelector(`.cell[data-key="${currentKey}"]`)?.focus({ preventScroll: true });
+}
+
+/** 从网格点开：压一条历史，后退即可回到网格 */
+function openModal(key) {
+  if (modal.hidden) {
+    showModalUI();
+    history.pushState({ key }, '', `#/${encodeURIComponent(key.split('/').pop())}`);
+  } else if (key === currentKey) {
+    toast('已经在看这个动画了');
+    return;
+  } else {
+    history.replaceState({ key }, '', `#/${encodeURIComponent(key.split('/').pop())}`);
+  }
+  loadDemo(key);
+}
+
+/** 关闭：有历史就退一格；深链直接进入的（root 标记）只清地址 */
+function closeModal() {
+  if (modal.hidden) return;
+  const state = history.state;
+  if (state && state.key && !state.root) {
+    history.back();
+    return;
+  }
+  hideModalUI();
+  history.replaceState(null, '', location.pathname);
+}
+
+window.addEventListener('popstate', () => {
+  const key = history.state?.key || gallery.keyOf(gallery.find(parseHash()));
+  if (!key || !gallery.findByKey(key)) {
+    hideModalUI();
+    return;
+  }
+  showModalUI();
+  loadDemo(key, { scroll: false });
+});
+
+$('viewer-close').addEventListener('click', closeModal);
+$('modal-scrim').addEventListener('click', closeModal);
+
+/* ── 载入 ── */
+let scrollOnNextLoad = true;
+let pendingKey = '';
+
+function loadDemo(key, { scroll = true } = {}) {
+  const item = gallery.findByKey(key);
+  if (!item) return;
+  scrollOnNextLoad = scroll;
+  pendingKey = key;
+  loader.loadUrl(`${item.base}/${item.n}.json`, item.n, item.p);
+}
+
+loader.addEventListener('load', (e) => {
+  const { animationData, name, source, bytes } = e.detail;
+  if (modal.hidden) showModalUI(); // 拖入本地文件时也要弹出预览
+  player.load({ animationData, name, source, bytes });
+  currentKey = pendingKey;
+  pendingKey = '';
+  currentName = name;
+  if (!modal.hidden) {
+    if (currentKey) gallery.setActive(currentKey, { scroll: scrollOnNextLoad });
+    else gallery.clearActive();
+  }
+  document.title = 'Lottie Preview';
+});
+
+loader.addEventListener('error', (e) => toast(e.detail.message, 'error'));
+loader.addEventListener('info', (e) => toast(e.detail.message));
+
+/* ── 舞台尺寸 ── */
+function layout() {
+  const meta = player.meta;
+  if (!meta || !meta.width || !meta.height) {
+    frame.style.width = '';
+    frame.style.height = '';
+    return;
+  }
+  const pad = controls.fit === 'cover' ? 0 : 48;
+  const availW = Math.max(48, stage.clientWidth - pad);
+  const availH = Math.max(48, stage.clientHeight - pad);
+  const scale = controls.fit === 'cover'
+    ? Math.max(availW / meta.width, availH / meta.height)
+    : Math.min(availW / meta.width, availH / meta.height);
+
+  frame.style.width = `${(meta.width * scale).toFixed(1)}px`;
+  frame.style.height = `${(meta.height * scale).toFixed(1)}px`;
+}
+
+player.addEventListener('ready', layout);
+player.addEventListener('error', (e) => toast(e.detail.message, 'error'));
+new ResizeObserver(layout).observe(stage);
+
+controls.addEventListener('nav', (e) => navigate(e.detail.dir));
+controls.addEventListener('fit', layout);
+
+$('meta-path').addEventListener('click', () => {
+  const item = gallery.findByKey(currentKey);
+  if (item) copyText(item.p);
+});
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制');
+  } catch {
+    toast('复制失败，请检查浏览器权限', 'error');
+  }
+}
+
+function navigate(dir) {
+  const list = gallery.filtered;
+  if (!list.length) return;
+  const index = list.findIndex((item) => `${item.s}/${item.n}` === currentKey);
+  const next = list[(index + dir + list.length) % list.length] ?? list[0];
+  const key = `${next.s}/${next.n}`;
+  history.replaceState({ key }, '', `#/${encodeURIComponent(next.n)}`);
+  loadDemo(key);
+}
+
+/* ── 右键菜单 ── */
+const menu = $('menu');
+let menuKey = '';
+
+let menuOpenedAt = 0;
+
+function openMenu(x, y, item) {
+  const toggle = menu.querySelector('.menu__item');
+  const collected = gallery.isCollected(item.n);
+  toggle.textContent = collected ? '取消收藏' : '收藏';
+  toggle.dataset.act = collected ? 'uncollect' : 'collect';
+  menu.hidden = false;
+  menuOpenedAt = performance.now();
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.min(x, innerWidth - rect.width - 8)}px`;
+  menu.style.top = `${Math.min(y, innerHeight - rect.height - 8)}px`;
+  menu.querySelector('.menu__item:not([hidden])')?.focus({ preventScroll: true });
+}
+
+// 打开瞬间浏览器可能补发一次 scroll（右键定位引起），给 200ms 宽限期，避免菜单一闪就没
+function closeMenu(force = false) {
+  if (!force && performance.now() - menuOpenedAt < 200) return;
+  menu.hidden = true;
+}
+
+$('gallery').addEventListener('contextmenu', (e) => {
+  const cell = e.target.closest('.cell');
+  if (!cell) return;
+  const item = gallery.findByKey(cell.dataset.key);
+  if (!item) return;
+  e.preventDefault();
+  menuKey = cell.dataset.key;
+  openMenu(e.clientX, e.clientY, item);
+});
+
+menu.addEventListener('click', async (e) => {
+  const btn = e.target.closest('.menu__item');
+  if (!btn) return;
+  const item = gallery.findByKey(menuKey);
+  closeMenu(true);
+  if (!item) return;
+
+  if (btn.dataset.act === 'collect') await collect(item);
+  if (btn.dataset.act === 'uncollect') await uncollect(item);
+  if (btn.dataset.act === 'copy') await copyFile(item);
+  if (btn.dataset.act === 'delete') askDelete(item);
+});
+
+/** 收藏：服务端把文件复制到 main/collect/ */
+async function collect(item) {
+  try {
+    const res = await fetch(COLLECT_API, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: item.p }),
+    });
+    if (!res.ok) throw new Error(String(res.status));
+    const data = await res.json();
+    toast(`已收藏 → ${data.path}`);
+    await gallery.reload();
+  } catch {
+    toast('收藏失败：写入文件需要 node main/server.mjs 启动', 'error');
+  }
+}
+
+/** 取消收藏：删掉 main/collect/ 里的那份 */
+async function uncollect(item) {
+  try {
+    const res = await fetch('/api/uncollect', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: `main/collect/${item.n}.json` }),
+    });
+    if (!res.ok) throw new Error(String(res.status));
+    toast(`已取消收藏 ${item.n}`);
+    await gallery.reload();
+  } catch {
+    toast('取消收藏失败：需要 node main/server.mjs 启动', 'error');
+  }
+}
+
+/* ── 删除：先确认，再让服务端删文件 ── */
+const confirmDlg = $('confirm');
+let pendingDelete = null;
+
+function askDelete(item) {
+  pendingDelete = item;
+  $('confirm-name').textContent = `${item.n}.json`;
+  $('confirm-path').textContent = item.p;
+  confirmDlg.showModal();
+}
+
+$('confirm-cancel').addEventListener('click', () => {
+  pendingDelete = null;
+  confirmDlg.close();
+});
+confirmDlg.addEventListener('click', (e) => {
+  if (e.target === confirmDlg) {
+    pendingDelete = null;
+    confirmDlg.close();
+  }
+});
+
+$('confirm-ok').addEventListener('click', async () => {
+  const item = pendingDelete;
+  pendingDelete = null;
+  confirmDlg.close();
+  if (item) await removeItem(item);
+});
+
+async function removeItem(item) {
+  try {
+    const res = await fetch('/api/delete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: item.p }),
+    });
+    if (!res.ok) throw new Error(String(res.status));
+    lastManualRefresh = performance.now();
+    toast(`已删除 ${item.n}.json`);
+    await gallery.refresh();
+  } catch {
+    toast('删除失败：需要 node main/server.mjs 启动', 'error');
+  }
+}
+
+/** 复制：把文件放进系统剪贴板（Windows 的「复制文件」），失败则退回另存 */
+async function copyFile(item) {
+  try {
+    const res = await fetch(COPY_API, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: item.p }),
+    });
+
+    if (res.ok) {
+      toast(`已复制 ${item.n}.json，可直接 Ctrl+V 粘贴`);
+      return;
+    }
+    if (res.status !== 501 && res.status !== 404) {
+      const data = await res.json().catch(() => ({}));
+      if (data.error) console.warn('剪贴板接口:', data.error, data.detail || '');
+    }
+    await saveFile(item);
+  } catch {
+    await saveFile(item);
+  }
+}
+
+/** 没有服务端剪贴板时的退路：保存对话框 / 下载 */
+async function saveFile(item) {
+  const url = `${item.base}/${item.n}.json`;
+  try {
+    const blob = await (await fetch(url)).blob();
+
+    if (window.showSaveFilePicker) {
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName: `${item.n}.json`,
+          types: [{ description: 'Lottie JSON', accept: { 'application/json': ['.json'] } }],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        toast(`已另存为 ${handle.name}`);
+        return;
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+      }
+    }
+
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${item.n}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    toast(`已保存 ${item.n}.json 到下载目录`);
+  } catch {
+    toast('复制失败', 'error');
+  }
+}
+
+document.addEventListener('click', (e) => {
+  if (!menu.hidden && !e.target.closest('#menu')) closeMenu(true);
+});
+window.addEventListener('blur', closeMenu);
+window.addEventListener('scroll', closeMenu, true);
+window.addEventListener('resize', closeMenu);
+
+/* ── 搜索建议 ── */
+const searchInput = $('search');
+const suggest = $('suggest');
+let suggestList = [];
+let suggestIdx = -1;
+
+function hideSuggest() {
+  if (suggest.hidden) return;
+  suggest.hidden = true;
+  suggestList = [];
+  suggestIdx = -1;
+  searchInput.setAttribute('aria-expanded', 'false');
+}
+
+function markMatch(name, query) {
+  const q = query.trim();
+  const i = name.toLowerCase().indexOf(q.toLowerCase());
+  if (i < 0 || !q) return name;
+  return `${name.slice(0, i)}<mark>${name.slice(i, i + q.length)}</mark>${name.slice(i + q.length)}`;
+}
+
+function renderSuggest(query) {
+  const items = gallery.suggest(query);
+  if (!query.trim() || !items.length) return hideSuggest();
+
+  suggestList = items;
+  suggestIdx = -1;
+  suggest.innerHTML = items
+    .map(
+      (item, i) => `
+      <button class="suggest__item" role="option" data-idx="${i}">
+        <span class="suggest__name">${markMatch(item.n, query)}</span>
+        <span class="suggest__meta">${item.s === 'collect' ? '收藏' : item.s} · ${item.w}×${item.h}</span>
+      </button>`
+    )
+    .join('');
+  suggest.hidden = false;
+  searchInput.setAttribute('aria-expanded', 'true');
+}
+
+function highlightSuggest(index) {
+  suggestIdx = index;
+  [...suggest.children].forEach((el, i) => el.classList.toggle('is-active', i === index));
+  suggest.children[index]?.scrollIntoView({ block: 'nearest' });
+}
+
+searchInput.addEventListener('keydown', (e) => {
+  if (suggest.hidden) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const delta = e.key === 'ArrowDown' ? 1 : -1;
+    highlightSuggest((suggestIdx + delta + suggestList.length) % suggestList.length);
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    const item = suggestList[suggestIdx >= 0 ? suggestIdx : 0];
+    if (item) {
+      hideSuggest();
+      searchInput.blur();
+      openModal(`${item.s}/${item.n}`);
+    }
+  } else if (e.key === 'Escape') {
+    hideSuggest();
+    searchInput.blur();
+  }
+});
+
+searchInput.addEventListener('focus', () => {
+  if (searchInput.value.trim()) renderSuggest(searchInput.value);
+});
+searchInput.addEventListener('blur', () => setTimeout(hideSuggest, 120));
+
+// 按住不让输入框失焦，点击后再执行
+suggest.addEventListener('mousedown', (e) => e.preventDefault());
+suggest.addEventListener('click', (e) => {
+  const btn = e.target.closest('.suggest__item');
+  if (!btn) return;
+  const item = suggestList[Number(btn.dataset.idx)];
+  if (!item) return;
+  hideSuggest();
+  searchInput.blur();
+  openModal(`${item.s}/${item.n}`);
+});
+
+let searchTimer = 0;
+searchInput.addEventListener('input', (e) => {
+  const value = e.target.value;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    gallery.setQuery(value);
+    renderSuggest(value);
+  }, 110);
+});
+
+/* ── 快捷键 ── */
+document.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const t = e.target;
+  const typing = t instanceof HTMLElement && (t.matches('input, select, textarea') || t.isContentEditable);
+
+  if (e.key === 'Escape' && !menu.hidden) {
+    closeMenu(true);
+    return;
+  }
+
+  if (typing) {
+    if (e.key === 'Escape') t.blur();
+    return;
+  }
+
+  if (modal.hidden) {
+    if (e.key === '?') toggleHelp($('help-pop').hidden);
+    if (e.key === 'Escape') toggleHelp(false);
+    return;
+  }
+
+  switch (e.key) {
+    case ' ':
+    case 'Spacebar':
+      e.preventDefault();
+      player.toggle();
+      break;
+    case 'ArrowLeft':
+      e.preventDefault();
+      player.step(e.shiftKey ? -10 : -1);
+      break;
+    case 'ArrowRight':
+      e.preventDefault();
+      player.step(e.shiftKey ? 10 : 1);
+      break;
+    case 'Home':
+      e.preventDefault();
+      player.pause();
+      player.seekFrame(0);
+      break;
+    case 'End':
+      e.preventDefault();
+      player.pause();
+      player.seekFrame(player.totalFrames - 1);
+      break;
+    case 'k':
+    case 'K':
+      navigate(-1);
+      break;
+    case 'j':
+    case 'J':
+      navigate(1);
+      break;
+    case 'Escape':
+      if (!$('help-pop').hidden) toggleHelp(false);
+      else closeModal();
+      break;
+  }
+});
+
+/* ── 帮助 ── */
+$('help-btn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleHelp($('help-pop').hidden);
+});
+$('help-close').addEventListener('click', () => toggleHelp(false));
+document.addEventListener('click', (e) => {
+  if ($('help-pop').hidden) return;
+  if (e.target.closest('#help-pop, #help-btn')) return;
+  toggleHelp(false);
+});
+
+function toggleHelp(show) {
+  $('help-pop').hidden = !show;
+  $('help-btn').setAttribute('aria-expanded', String(show));
+}
+
+/* 主题切换：先停帧，换完再跑，避免几十个动画同时重绘卡住 */
+themeBtn.addEventListener('click', () => {
+  if (themeBtn.disabled) return;
+  themeBtn.disabled = true;
+  gallery.setRunning(false);
+
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  setTheme(next);
+
+  setTimeout(() => {
+    gallery.setRunning(true);
+    themeBtn.disabled = false;
+  }, 280);
+});
+
+document.addEventListener('visibilitychange', () => {
+  gallery.setRunning(!document.hidden);
+});
+
+/* ── 索引变动推送：往 demo/ 里拖文件夹时自动刷新 ── */
+let lastManualRefresh = 0;
+
+async function refreshSets(info = {}) {
+  const before = new Set(gallery.sets.map((set) => set.id));
+  try {
+    await gallery.refresh();
+  } catch {
+    return;
+  }
+  if (performance.now() - lastManualRefresh < 2000) return; // 自己刚删过，别重复提示
+  const added = gallery.sets.filter((set) => !before.has(set.id));
+  if (added.length) {
+    toast(`发现新分集：${added.map((set) => `${set.label}（${set.count}）`).join('、')}`);
+  } else if (info.total) {
+    toast(`索引已更新：${info.sets?.length ?? '-'} 组 / ${info.total} 个`);
+  }
+}
+
+function subscribeIndex() {
+  if (!window.EventSource) return;
+  const source = new EventSource('/api/events');
+  source.addEventListener('index', (e) => {
+    let info = {};
+    try {
+      info = JSON.parse(e.data);
+    } catch { /* 忽略坏消息 */ }
+    refreshSets(info);
+  });
+}
+
+/* ── 启动 ── */
+const LOCAL_URL = 'http://localhost:4173/main/';
+
+async function probeServer() {
+  try {
+    await fetch(`${LOCAL_URL}package.json`, {
+      mode: 'no-cors', cache: 'no-store', signal: AbortSignal.timeout(800),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function showServerNotice() {
+  $('gallery-empty').hidden = false;
+  $('gallery-empty').textContent = '没有读到 demo 动画集 · 请用本地服务器打开';
+  $('empty').hidden = false;
+  $('empty').innerHTML = `
+    <p>demo 动画集索引没加载出来。<br>
+      请在项目根目录运行 <code>node main/server.mjs</code>，或双击 <code>start.bat</code>，
+      再访问 <code>http://localhost:4173/main/</code>。</p>
+    <div class="empty__actions" id="empty-actions">
+      <label class="btn btn--soft" for="file-input">选择本地文件</label>
+    </div>`;
+
+  if (await probeServer()) {
+    document.getElementById('empty-actions')?.insertAdjacentHTML(
+      'afterbegin',
+      `<a class="btn btn--primary" href="${LOCAL_URL}">打开 localhost:4173/main</a>`
+    );
+  }
+}
+
+player.setSpeed($('speed').value);
+player.setLoop(true);
+
+if (await gallery.mount()) {
+  gallery.applyFilter();
+  subscribeIndex();
+  const initial = parseHash();
+  const item = gallery.find(initial);
+  if (item) {
+    const key = `${item.s}/${item.n}`;
+    history.replaceState({ key, root: true }, '', `#/${encodeURIComponent(item.n)}`);
+    showModalUI();
+    loadDemo(key, { scroll: false });
+  }
+} else {
+  await showServerNotice();
+}

@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lottie Preview</title>
+<meta name="description" content="纯前端 Lottie 预览：demo 动画集铺满整屏、进视口即加载播放，点击弹窗细看。">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0b0e14">
+<link rel="icon" type="image/png" sizes="64x64" href="assets/favicon.png">
+<link rel="apple-touch-icon" href="assets/app-icon.png">
+<link rel="stylesheet" href="css/app.css">
+<script>
+  /* 主题要在首屏绘制前定下来，避免闪一下 */
+  try {
+    var saved = localStorage.getItem('lp-theme');
+    document.documentElement.dataset.theme = saved === 'light' ? 'light' : 'dark';
+  } catch (e) { document.documentElement.dataset.theme = 'dark'; }
+</script>
+</head>
+<body>
+
+<!-- ── icon sprite ─────────────────────────────────────────────── -->
+<svg class="sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 4.8v14.4L19.5 12z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><rect x="7" y="5" width="3.6" height="14" rx="1.4" fill="currentColor" stroke="none"/><rect x="13.4" y="5" width="3.6" height="14" rx="1.4" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-prev" viewBox="0 0 24 24"><path d="M18.5 5.6v12.8L9 12z" fill="currentColor" stroke="none"/><rect x="4.5" y="5" width="2.6" height="14" rx="1.3" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="M5.5 5.6v12.8L15 12z" fill="currentColor" stroke="none"/><rect x="16.9" y="5" width="2.6" height="14" rx="1.3" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-loop" viewBox="0 0 24 24"><path d="M17 3.5 20.5 7 17 10.5M20.5 7H8a4.5 4.5 0 0 0-4.5 4.5v1M7 20.5 3.5 17 7 13.5M3.5 17H16a4.5 4.5 0 0 0 4.5-4.5v-1"/></symbol>
+  <symbol id="i-fit" viewBox="0 0 24 24"><path d="M9 3.5H5.5A2 2 0 0 0 3.5 5.5V9M15 3.5h3.5a2 2 0 0 1 2 2V9M9 20.5H5.5a2 2 0 0 1-2-2V15M15 20.5h3.5a2 2 0 0 0 2-2V15"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4.5 4.5"/></symbol>
+  <symbol id="i-open" viewBox="0 0 24 24"><path d="M3.5 7.5A2 2 0 0 1 5.5 5.5h3.2a2 2 0 0 1 1.6.8l1 1.4h6.2a2 2 0 0 1 2 2v.8"/><path d="M3.5 10.5h17l-2 8.2a2 2 0 0 1-2 1.6H5.5a2 2 0 0 1-2-1.6z"/></symbol>
+  <symbol id="i-drop" viewBox="0 0 24 24"><path d="M12 3.5v11M7.5 10 12 14.5 16.5 10"/><path d="M4 17.5v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.4a2.5 2.5 0 1 1 3.9 2.1c-.9.6-1.5 1-1.5 2.1"/><circle cx="12" cy="17.3" r="0.9" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 10.6v5.6"/><circle cx="12" cy="7.9" r="0.95" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.6v6"/><circle cx="12" cy="16.6" r="0.95" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.6v2M12 19.4v2M2.6 12h2M19.4 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M18.7 5.3l-1.4 1.4M6.7 17.3l-1.4 1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.4A8.4 8.4 0 0 1 9.6 4a8.6 8.6 0 1 0 10.4 10.4z"/></symbol>
+</svg>
+
+<!-- ── 顶栏 ───────────────────────────────────────────────────── -->
+<header class="bar">
+  <a class="brand" href="./" aria-label="Lottie Preview">
+    <span class="brand__mark"><img src="assets/app-icon.png" alt=""></span>
+    <span class="brand__text">
+      <strong>Lottie Preview</strong>
+      <small>本地动画预览 · <b id="library-count">—</b></small>
+    </span>
+  </a>
+
+  <label class="search" for="search">
+    <svg class="icon"><use href="#i-search"/></svg>
+    <input type="search" id="search" placeholder="搜索动画…" autocomplete="off" spellcheck="false"
+           aria-label="搜索动画" role="combobox" aria-autocomplete="list" aria-controls="suggest" aria-expanded="false">
+  </label>
+
+  <div class="bar__actions">
+    <button class="icon-btn" id="theme-btn" title="切换到白天" aria-label="切换到白天">
+      <svg class="icon icon--sun"><use href="#i-sun"/></svg>
+      <svg class="icon icon--moon"><use href="#i-moon"/></svg>
+    </button>
+    <button class="btn btn--ghost" id="help-btn" aria-expanded="false" aria-controls="help-pop">
+      <svg class="icon"><use href="#i-help"/></svg><span class="btn__label">快捷键</span>
+    </button>
+    <label class="btn btn--primary" for="file-input">
+      <svg class="icon"><use href="#i-open"/></svg><span>打开文件</span>
+    </label>
+    <input class="sr-only" type="file" id="file-input" accept=".json,.lottie,application/json" multiple>
+  </div>
+  <div class="suggest" id="suggest" role="listbox" aria-label="搜索建议" hidden></div>
+</header>
+
+<nav class="chips" id="chips" role="tablist" aria-label="动画集"></nav>
+
+<!-- ── 整屏网格 ───────────────────────────────────────────────── -->
+<main class="sheet" id="sheet">
+  <div class="gallery" id="gallery" role="listbox" aria-label="动画列表"></div>
+  <p class="gallery__empty" id="gallery-empty" hidden>没有匹配的动画</p>
+  <div class="sheet__empty" id="empty">
+    <p>把 <code>.json</code> / <code>.lottie</code> 拖进窗口即可预览，所有解析都在本地完成。</p>
+  </div>
+</main>
+
+<!-- ── 预览弹窗 ───────────────────────────────────────────────── -->
+<div class="modal" id="modal" hidden>
+  <div class="modal__scrim" id="modal-scrim"></div>
+
+  <section class="dialog" role="dialog" aria-modal="true" aria-label="动画预览">
+    <header class="dialog__head">
+      <div class="dialog__title">
+        <h1 id="meta-name">—</h1>
+        <button class="dialog__path" id="meta-path" title="点击复制路径">demo/—</button>
+      </div>
+      <dl class="dialog__stats" id="meta-stats"></dl>
+      <button class="icon-btn icon-btn--sm" id="viewer-close" title="关闭 (Esc)" aria-label="关闭">
+        <svg class="icon"><use href="#i-close"/></svg>
+      </button>
+    </header>
+
+    <div class="dialog__stage" id="stage" data-bg="checker" data-fit="contain">
+      <div class="stage__frame" id="stage-frame"><div class="player" id="player"></div></div>
+    </div>
+
+    <div class="dock" id="transport" data-disabled="true">
+      <div class="seek">
+        <span class="seek__time" id="time-cur">0.00</span>
+        <input type="range" id="seek" min="0" max="100" step="1" value="0" aria-label="播放进度">
+        <span class="seek__time seek__time--total" id="time-total">0.00</span>
+      </div>
+
+      <div class="dock__row">
+        <div class="group">
+          <button class="icon-btn" id="prev" title="上一个 (K)" aria-label="上一个"><svg class="icon"><use href="#i-prev"/></svg></button>
+          <button class="icon-btn icon-btn--play" id="play" title="播放 / 暂停 (空格)" aria-label="播放" data-state="paused">
+            <svg class="icon icon--play"><use href="#i-play"/></svg>
+            <svg class="icon icon--pause"><use href="#i-pause"/></svg>
+          </button>
+          <button class="icon-btn" id="next" title="下一个 (J)" aria-label="下一个"><svg class="icon"><use href="#i-next"/></svg></button>
+
+          <span class="divider" role="presentation"></span>
+
+          <button class="icon-btn is-on" id="loop" title="循环播放 (L)" aria-label="循环播放" aria-pressed="true">
+            <svg class="icon"><use href="#i-loop"/></svg>
+          </button>
+
+          <label class="select" title="播放速度">
+            <span class="select__label">速度</span>
+            <select id="speed" aria-label="播放速度">
+              <option value="0.25">0.25×</option>
+              <option value="0.5">0.5×</option>
+              <option value="0.75">0.75×</option>
+              <option value="1" selected>1×</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2×</option>
+              <option value="3">3×</option>
+              <option value="4">4×</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="group group--end">
+          <div class="swatches" id="swatches" role="group" aria-label="画布背景">
+            <button class="swatch swatch--checker is-on" data-bg="checker" title="透明棋盘格" aria-label="透明棋盘格"></button>
+            <button class="swatch" data-bg="#0f131a" style="--sw:#0f131a" title="深色" aria-label="深色背景"></button>
+            <button class="swatch" data-bg="#ffffff" style="--sw:#ffffff" title="白色" aria-label="白色背景"></button>
+            <button class="swatch" data-bg="#2aabee" style="--sw:#2aabee" title="Telegram 蓝" aria-label="Telegram 蓝背景"></button>
+            <label class="swatch swatch--custom" title="自定义颜色">
+              <input type="color" id="bg-color" value="#12161f" aria-label="自定义背景色">
+            </label>
+          </div>
+          <button class="icon-btn is-on" id="fit" title="适应 / 铺满 (F)" aria-label="适应 / 铺满">
+            <svg class="icon"><use href="#i-fit"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- ── 右键菜单 ───────────────────────────────────────────────── -->
+<div class="menu" id="menu" role="menu" hidden>
+  <button class="menu__item" role="menuitem" data-act="collect">收藏</button>
+  <button class="menu__item" role="menuitem" data-act="copy">复制</button>
+  <div class="menu__sep" role="separator"></div>
+  <button class="menu__item menu__item--danger" role="menuitem" data-act="delete">删除</button>
+</div>
+
+<dialog class="confirm" id="confirm">
+  <h2>删除这个文件？</h2>
+  <p class="confirm__name" id="confirm-name">—</p>
+  <p class="confirm__path" id="confirm-path">—</p>
+  <p class="confirm__hint">会从磁盘上直接删除，无法撤销。</p>
+  <div class="confirm__actions">
+    <button class="btn btn--ghost" id="confirm-cancel">取消</button>
+    <button class="btn btn--danger" id="confirm-ok">删除</button>
+  </div>
+</dialog>
+
+<!-- ── 浮层 ───────────────────────────────────────────────────── -->
+<div class="drop" id="drop" aria-hidden="true">
+  <div class="drop__card">
+    <svg class="icon"><use href="#i-drop"/></svg>
+    <strong>松手即可预览</strong>
+    <span>.json / .lottie</span>
+  </div>
+</div>
+
+<div class="popover" id="help-pop" hidden role="dialog" aria-label="快捷键">
+  <div class="popover__head">
+    <strong>快捷键</strong>
+    <button class="icon-btn icon-btn--sm" id="help-close" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button>
+  </div>
+  <dl class="keys">
+    <dt><kbd>空格</kbd></dt><dd>播放 / 暂停（弹窗内）</dd>
+    <dt><kbd>←</kbd><kbd>→</kbd></dt><dd>上一帧 / 下一帧</dd>
+    <dt><kbd>K</kbd><kbd>J</kbd></dt><dd>上一个 / 下一个</dd>
+    <dt><kbd>Esc</kbd></dt><dd>关闭弹窗 / 面板</dd>
+  </dl>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite">
+  <svg class="icon toast__icon"><use href="#i-info"/></svg>
+  <span id="toast-text"></span>
+</div>
+
+<script src="js/lottie.min.js"></script>
+<script type="module" src="js/main.js"></script>
+<script>
+  /* file:// 下浏览器会以 CORS 拦截 ES 模块，main.js 根本不会执行。
+     这里用一段普通脚本兜底，给出可操作的引导，而不是留一个死界面。 */
+  (function () {
+    if (location.protocol !== 'file:') return;
+
+    document.documentElement.dataset.protocol = 'file';
+    var empty = document.getElementById('empty');
+    if (empty) {
+      empty.innerHTML =
+        '<p>浏览器不允许 <code>file://</code> 页面加载 ES 模块和本地 JSON。<br>' +
+        '双击项目根目录的 <code>start.bat</code>，或在项目根目录运行 <code>node main/server.mjs</code>，' +
+        '再访问 <code>http://localhost:4173/main/</code>。</p>' +
+        '<div class="empty__actions" id="empty-actions"></div>';
+    }
+
+    var ctrl = new AbortController();
+    setTimeout(function () { ctrl.abort(); }, 900);
+    fetch('http://localhost:4173/main/package.json', { mode: 'no-cors', cache: 'no-store', signal: ctrl.signal })
+      .then(function () {
+        var box = document.getElementById('empty-actions');
+        if (box) box.innerHTML = '<a class="btn btn--primary" href="http://localhost:4173/main/">打开 localhost:4173/main</a>';
+      })
+      .catch(function () {});
+  })();
+</script>
+</body>
+</html>

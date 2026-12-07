@@ -1,0 +1,18 @@
+# 依赖与本地缓存
+node_modules/
+.edge-profile/
+.shot*.png
+.DS_Store
+*.log
+.workbuddy
+
+# 动画资源只留在本地
+#
+# 必须写 demo/* 而不是 demo/：
+# 目录整体被忽略时 Git 不会进去看，后面的 ! 也无法把占位文件捞回来。
+# 用 /* 只忽略目录内容，.gitkeep 才能被单独跟踪、把目录本身保住。
+demo/*
+!demo/.gitkeep
+
+main/collect/*
+!main/collect/.gitkeep

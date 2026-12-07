@@ -1,0 +1,16 @@
+{
+  "name": "lottie-preview",
+  "version": "1.0.0",
+  "private": true,
+  "description": "纯前端 Lottie 实时预览台，按 demo/ 下的文件夹分集",
+  "type": "module",
+  "scripts": {
+    "menu": "node cli.mjs",
+    "dev": "node cli.mjs --start",
+    "start": "node server.mjs",
+    "manifest": "node tools/build-manifest.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
