@@ -310,8 +310,29 @@ kbd {
   box-shadow: var(--tile-shadow, inset 0 1px 0 rgba(255, 255, 255, .05), 0 8px 20px -16px rgba(0, 0, 0, .9));
   transition: border-color .18s var(--ease), transform .18s var(--ease), box-shadow .18s var(--ease);
 }
-.cell__box canvas, .cell__box svg { display: block; max-width: 100%; max-height: 100%; }
+.cell__box canvas, .cell__box svg, .cell__box img { display: block; max-width: 100%; max-height: 100%; }
 .thumb { display: block; }
+
+/* 批量选择的勾选圈：平时不占视野，进选择模式才出现 */
+.cell__tick {
+  position: absolute; top: 8px; left: 8px;
+  width: 18px; height: 18px;
+  display: none;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, .6);
+  background: rgba(10, 13, 19, .5);
+  transition: background .14s var(--ease), border-color .14s var(--ease);
+}
+.cell__tick::after {
+  content: ""; display: none;
+  position: absolute; left: 5px; top: 2.5px;
+  width: 5px; height: 9px;
+  border: 2px solid #fff; border-top: 0; border-left: 0;
+  transform: rotate(42deg);
+}
+.gallery.is-selecting .cell__tick { display: block; }
+.cell.is-picked .cell__tick { background: #e5484d; border-color: #e5484d; }
+.cell.is-picked .cell__tick::after { display: block; }
 
 /* 收藏过的：壳上常驻一道加粗的暖色边，颜色留给 hover 与当前打开的那一个去改 */
 .cell.is-collected .cell__box {
@@ -328,6 +349,14 @@ kbd {
   transform: translateY(-2px);
   box-shadow: var(--tile-shadow-hover, inset 0 1px 0 rgba(255, 255, 255, .07), 0 16px 28px -18px rgba(0, 0, 0, 1));
 }
+
+/* 批量选择：没选的压暗，选中的镶红边 */
+.gallery.is-selecting .cell:not(.is-picked) .cell__box { opacity: .58; }
+.cell.is-picked .cell__box {
+  border-color: #e5484d;
+  box-shadow: 0 0 0 2px rgba(229, 72, 77, .4), 0 10px 22px -18px rgba(229, 72, 77, .9);
+}
+.cell.is-picked .cell__name { color: #f2777a; }
 
 .cell:focus-visible { outline: none; }
 .cell:focus-visible .cell__box { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(42, 171, 238, .3); }
@@ -451,6 +480,7 @@ kbd {
 .stage__frame { display: grid; place-items: center; }
 .dialog__stage[data-loaded="false"] .stage__frame { display: none; }
 .player { width: 100%; height: 100%; }
+.player img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .player svg, .player canvas { display: block; width: 100% !important; height: 100% !important; }
 
 /* ── 9. 弹窗底部控制坞 ───────────────────────────────────────── */
@@ -466,6 +496,12 @@ kbd {
 .dock[data-disabled="true"] select,
 .dock[data-disabled="true"] input[type="color"],
 .dock[data-disabled="true"] .swatch { pointer-events: none; }
+
+/* 图片没有时间轴：进度条收起来，播放 / 循环 / 速度置灰 */
+.dock[data-kind="image"] .seek { display: none; }
+.dock[data-kind="image"] .icon-btn--play,
+.dock[data-kind="image"] #loop,
+.dock[data-kind="image"] .select { opacity: .35; pointer-events: none; }
 
 .seek {
   display: grid; grid-template-columns: 44px 1fr 44px;
@@ -598,7 +634,7 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border: 0; bo
 }
 .confirm::backdrop { background: rgba(4, 6, 10, .55); backdrop-filter: blur(4px); }
 .confirm h2 { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
-.confirm__name { margin: 0; font: 500 12.5px/1.5 var(--mono); overflow-wrap: anywhere; }
+.confirm__name { margin: 0; font: 500 12.5px/1.5 var(--mono); overflow-wrap: anywhere; max-height: 108px; overflow-y: auto; }
 .confirm__path { margin: 2px 0 0; font: 400 11px/1.5 var(--mono); color: var(--faint); overflow-wrap: anywhere; }
 .confirm__hint { margin: 10px 0 0; font-size: 11.5px; color: var(--muted); }
 .confirm__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
@@ -695,6 +731,39 @@ body.is-dragging .drop__card { transform: scale(1); }
 .toast[data-kind="error"] .toast__icon { color: #e5484d; }
 .toast[data-kind="error"] #toast-text { color: #e5484d; }
 [data-theme="light"] .toast[data-kind="error"] #toast-text { color: #c62a2f; }
+
+/* 批量操作条：贴着底部浮在网格之上 */
+.bulk {
+  position: fixed; left: 50%; bottom: 26px; z-index: 90;
+  display: flex; align-items: center; gap: 2px;
+  padding: 7px 8px 7px 14px;
+  background: var(--glass-strong);
+  border: 1px solid var(--line-strong);
+  border-radius: 99px;
+  box-shadow: 0 22px 50px -26px rgba(0, 0, 0, .85);
+  backdrop-filter: var(--blur);
+  transform: translateX(-50%);
+  animation: bulk-in .18s var(--ease);
+}
+@keyframes bulk-in { from { opacity: 0; transform: translate(-50%, 10px); } }
+.bulk__count {
+  padding-right: 10px;
+  font: 500 12px/1 var(--mono);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.bulk__btn {
+  height: 28px; padding: 0 12px;
+  border-radius: 99px;
+  font-size: 12px;
+  color: var(--muted);
+  transition: background .14s var(--ease), color .14s var(--ease);
+}
+.bulk__btn:hover { background: var(--surface-3); color: var(--text); }
+.bulk__btn:disabled { opacity: .4; pointer-events: none; }
+.bulk__btn--danger { color: #e5484d; }
+.bulk__btn--danger:hover { background: rgba(229, 72, 77, .14); color: #e5484d; }
 
 html[data-protocol="file"] label[for="file-input"] { opacity: .4; pointer-events: none; }
 

@@ -107,31 +107,38 @@ export class Controls extends EventTarget {
     loop.setAttribute('aria-pressed', String(on));
   }
 
-  /** 动画载入完成后重置进度条量程 */
+  /** 载入完成后重置元信息；进度条只有动画才有量程 */
   setMeta(meta) {
     if (!meta) return;
-    const { seek, metaName, metaPath, metaStats, stage } = this.#els;
+    const { metaName, metaPath, metaStats, stage, transport } = this.#els;
+    const kind = meta.kind === 'image' ? 'image' : 'lottie';
 
+    transport.dataset.kind = kind;
     stage.dataset.loaded = 'true';
     metaName.textContent = meta.name;
     metaPath.textContent = meta.source || '本地文件';
-    metaPath.dataset.copy = `${meta.name}.json`;
 
-    const stats = [
-      `${meta.width}×${meta.height}`,
-      `${meta.frameRate} fps`,
-      `${fmt(meta.frames / meta.frameRate)} s`,
-      `${meta.frames} 帧`,
-      fmtBytes(meta.bytes),
-      `${meta.layers} 层`,
-    ];
+    const stats =
+      kind === 'image'
+        ? [`${meta.width}×${meta.height}`, meta.ext || '图片', fmtBytes(meta.bytes)]
+        : [
+            `${meta.width}×${meta.height}`,
+            `${meta.frameRate} fps`,
+            `${fmt(meta.frames / meta.frameRate)} s`,
+            `${meta.frames} 帧`,
+            fmtBytes(meta.bytes),
+            `${meta.layers} 层`,
+          ];
     metaStats.innerHTML = stats.map((v) => `<span>${v}</span>`).join('');
 
-    seek.max = String(Math.max(0, meta.frames - 1));
-    seek.value = '0';
-    seek.style.setProperty('--p', 0);
-    this.#els.timeCur.textContent = '0.00';
-    this.#els.timeTotal.textContent = fmt(meta.frames / meta.frameRate);
+    if (kind === 'lottie') {
+      const { seek, timeCur, timeTotal } = this.#els;
+      seek.max = String(Math.max(0, meta.frames - 1));
+      seek.value = '0';
+      seek.style.setProperty('--p', 0);
+      timeCur.textContent = '0.00';
+      timeTotal.textContent = fmt(meta.frames / meta.frameRate);
+    }
 
     this.#syncState(this.#player.state);
     this.#syncLoop();

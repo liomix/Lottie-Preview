@@ -1,12 +1,13 @@
 /**
  * main.js
- * 入口：动画集网格（收藏 + demo/ 各文件夹）+ 预览弹窗。
+ * 入口：资源网格（收藏 + demo/ 各文件夹）+ 预览弹窗。
+ * 动画和图片同权：格子里既能是 Lottie，也能是 SVG / PNG / JPG。
  *
  * 网格里的每一格用 `<集>/<名字>` 作为唯一 key —— 收藏里的文件名和 demo 里的可能重名，
  * 用 key 才不会互相顶掉。
  */
 
-import { LottiePlayer } from './lottie-player.js';
+import { MediaPlayer } from './media-player.js';
 import { FileLoader } from './file-loader.js';
 import { Controls } from './controls.js';
 
@@ -14,6 +15,10 @@ const $ = (id) => document.getElementById(id);
 /** 拼 HTML 时的转义：文件名里偶尔有 & ' " 之类 */
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = (value) => String(value).replace(/[&<>"']/g, (c) => ESCAPES[c]);
+/** 索引里的 x 是后缀，老索引没有就按 json 认 */
+const fileOf = (item) => `${item.n}.${item.x || 'json'}`;
+/** 一格的身份：集 + 完整文件名（同名不同后缀也能区分） */
+const keyOf = (item) => `${item.s}/${fileOf(item)}`;
 const DEMO_ROOT = '../demo';
 const SETS_URL = `${DEMO_ROOT}/manifest.json`;
 const COLLECT_BASE = 'collect'; // 相对 /main/，实际就是 main/collect
@@ -61,7 +66,7 @@ async function fetchCollect() {
       ...item,
       s: 'collect',
       base: COLLECT_BASE,
-      p: `main/collect/${item.n}.json`,
+      p: `main/collect/${fileOf(item)}`,
     }));
   } catch {
     return [];
@@ -91,16 +96,22 @@ class Gallery {
   #running = true;
   #active = '';
   #filter = { path: 'collect', query: '' };
+  #selecting = false;
+  #picked = new Set();
+  #onSelect = () => {};
 
-  constructor({ onPick }) {
+  constructor({ onPick, onSelect }) {
     this.#onPick = onPick;
+    if (onSelect) this.#onSelect = onSelect;
     this.#observer = new IntersectionObserver((entries) => this.#onIntersect(entries), {
       root: this.#sheet,
       rootMargin: '320px 0px',
     });
     this.#root.addEventListener('click', (e) => {
       const cell = e.target.closest('.cell');
-      if (cell) this.#onPick(cell.dataset.key);
+      if (!cell) return;
+      if (this.#selecting) this.#togglePick(cell.dataset.key);
+      else this.#onPick(cell.dataset.key);
     });
     this.#chips.addEventListener('click', (e) => {
       const chip = e.target.closest('.chip');
@@ -136,9 +147,10 @@ class Gallery {
   /** 读 demo/manifest.json + 各集明细 + 收藏列表 */
   get sets() { return this.#sets; }
 
-  /** 拉一遍全部分集与收藏，返回还没写进实例的数据 */
+  /** 拉一遍分集索引与收藏列表 —— 动画都在这份索引里，一次请求就够 */
   async #fetchAll() {
     const index = await (await fetch(SETS_URL, { cache: 'no-store' })).json();
+
     const demoSets = (index.sets || []).map((set) => ({
       id: set.dir,
       label: set.label || set.dir,
@@ -147,31 +159,11 @@ class Gallery {
       total: set.total ?? set.count ?? 0,
     }));
 
-    // 只有自己直接放着动画的目录才有明细；纯分组目录（如 Telegram-Sticker）跳过
-    const demoItems = [];
-    await Promise.all(
-      demoSets
-        .filter((set) => set.count > 0)
-        .map(async (set) => {
-          try {
-            const manifest = await (await fetch(`${DEMO_ROOT}/${set.id}/manifest.json`)).json();
-            manifest.items.forEach((item) =>
-              demoItems.push({
-                ...item,
-                s: set.id,
-                base: `${DEMO_ROOT}/${set.id}`,
-                p: `demo/${set.id}/${item.n}.json`,
-              })
-            );
-          } catch {
-            console.warn('动画集读取失败:', set.id);
-          }
-        })
-    );
-
-    // 并行拉取会打乱顺序，按索引里的分集顺序 + 名字排回来
-    const rank = new Map(demoSets.map((set, i) => [set.id, i]));
-    demoItems.sort((a, b) => rank.get(a.s) - rank.get(b.s) || a.n.localeCompare(b.n));
+    const demoItems = (index.items || []).map((item) => ({
+      ...item,
+      base: `${DEMO_ROOT}/${item.s}`,
+      p: `demo/${item.s}/${fileOf(item)}`,
+    }));
 
     const collectItems = await fetchCollect();
     return { demoSets, demoItems, collectItems };
@@ -237,7 +229,7 @@ class Gallery {
   }
 
   #index() {
-    this.#byKey = new Map(this.#items.map((item) => [`${item.s}/${item.n}`, item]));
+    this.#byKey = new Map(this.#items.map((item) => [keyOf(item), item]));
     this.#byName = new Map();
     // 同名时 demo 优先，深链只认名字也能落到原文件
     this.#items.forEach((item) => {
@@ -278,6 +270,7 @@ class Gallery {
   }
 
   goPath(id) {
+    this.stopSelect();
     this.#filter.path = id;
     try { localStorage.setItem('lp-set', id); } catch { /* 隐私模式忽略 */ }
     this.#renderChips();
@@ -289,20 +282,22 @@ class Gallery {
     // 一次性拼字符串再插入：上千格时比逐个 createElement 快一个数量级
     this.#root.innerHTML = this.#items
       .map((item, i) => {
-        const key = `${item.s}/${item.n}`;
+        const key = keyOf(item);
         // 在 _ 后插入 <wbr>，长名字优先在词根处折行
         const label = esc(item.n).replace(/_/g, '_<wbr>');
         const marked = this.#collected.has(item.n) ? ' is-collected' : '';
         return (
           `<button class="cell${marked}" role="option" aria-selected="false" data-key="${esc(key)}" ` +
           `data-path="${esc(item.s)}" style="animation-delay:${Math.min(i, 40) * 5}ms">` +
-          `<span class="cell__box"><span class="thumb"></span></span><span class="cell__name">${label}</span></button>`
+          `<span class="cell__box"><span class="thumb"></span><span class="cell__tick"></span></span>` +
+          `<span class="cell__name">${label}</span></button>`
         );
       })
       .join('');
 
     this.#cells = new Map([...this.#root.children].map((cell) => [cell.dataset.key, cell]));
     this.#cells.forEach((cell) => this.#observer.observe(cell.querySelector('.cell__box')));
+    if (this.#selecting) this.#syncPicked();
   }
 
   #resetCells() {
@@ -332,13 +327,14 @@ class Gallery {
   }
 
   setQuery(query) {
+    this.stopSelect();
     this.#filter.query = query;
     this.applyFilter();
   }
 
   applyFilter({ keepScroll = false } = {}) {
     const list = this.filtered;
-    const visible = new Set(list.map((item) => `${item.s}/${item.n}`));
+    const visible = new Set(list.map((item) => keyOf(item)));
     this.#cells.forEach((cell, key) => { cell.hidden = !visible.has(key); });
 
     const query = this.#filter.query.trim();
@@ -354,7 +350,6 @@ class Gallery {
   find(name) { return this.#byName.get(name); }
   isCollected(name) { return this.#collected.has(name); }
   findByKey(key) { return this.#byKey.get(key); }
-  keyOf(item) { return item ? `${item.s}/${item.n}` : ''; }
 
   setActive(key, { scroll = true } = {}) {
     if (this.#active === key) return;
@@ -379,6 +374,54 @@ class Gallery {
     if (!this.#active) return;
     this.#cells.get(this.#active)?.classList.remove('is-active');
     this.#active = '';
+  }
+
+  /* ── 批量选择：右键那一格当作第一格，之后点谁选谁 ── */
+  get selecting() { return this.#selecting; }
+
+  startSelect(key) {
+    this.#selecting = true;
+    this.#picked.clear();
+    if (key && this.#byKey.has(key)) this.#picked.add(key);
+    this.#root.classList.add('is-selecting');
+    this.#syncPicked();
+  }
+
+  stopSelect() {
+    if (!this.#selecting) return;
+    this.#selecting = false;
+    this.#picked.clear();
+    this.#root.classList.remove('is-selecting');
+    this.#cells.forEach((cell) => cell.classList.remove('is-picked'));
+    this.#onSelect(0, 0);
+  }
+
+  /** 全选当前视图里看得见的那些 */
+  pickAll() {
+    this.#picked.clear();
+    this.#cells.forEach((cell, key) => {
+      if (!cell.hidden) this.#picked.add(key);
+    });
+    this.#syncPicked();
+  }
+
+  pickedItems() {
+    return [...this.#picked].map((key) => this.#byKey.get(key)).filter(Boolean);
+  }
+
+  #togglePick(key) {
+    if (this.#picked.has(key)) this.#picked.delete(key);
+    else this.#picked.add(key);
+    this.#syncPicked();
+  }
+
+  #syncPicked() {
+    let visible = 0;
+    this.#cells.forEach((cell, key) => {
+      if (!cell.hidden) visible += 1;
+      cell.classList.toggle('is-picked', this.#picked.has(key));
+    });
+    this.#onSelect(this.#picked.size, visible);
   }
 
   /** 弹窗打开时省电 / 切主题前停帧 */
@@ -422,12 +465,26 @@ class Gallery {
     const key = cell.dataset.key;
     const item = this.#byKey.get(key);
     const holder = cell.querySelector('.thumb');
-    if (!item || !holder || !window.lottie) return;
+    if (!item || !holder) return;
 
     const box = Math.max(24, (cell.querySelector('.cell__box').clientWidth || 100) - 16);
-    const ratio = item.h ? item.w / item.h : 1;
+    const ratio = item.w && item.h ? item.w / item.h : 1;
     holder.style.width = `${(ratio >= 1 ? box : box * ratio).toFixed(1)}px`;
     holder.style.height = `${(ratio >= 1 ? box / ratio : box).toFixed(1)}px`;
+
+    // 图片：一张 <img> 就够，没有播放实例要维护
+    if (item.t === 'image') {
+      const img = new Image();
+      img.decoding = 'async';
+      img.alt = '';
+      img.addEventListener('error', () => this.#release(key), { once: true });
+      img.src = `${item.base}/${fileOf(item)}`;
+      holder.append(img);
+      this.#playing.set(key, { anim: null, img, ready: true, t0: 0 });
+      return;
+    }
+
+    if (!window.lottie) return;
 
     try {
       const anim = window.lottie.loadAnimation({
@@ -435,7 +492,7 @@ class Gallery {
         renderer: 'svg',
         loop: false,
         autoplay: false,
-        path: `${item.base}/${item.n}.json`,
+        path: `${item.base}/${fileOf(item)}`,
         rendererSettings: { preserveAspectRatio: 'xMidYMid meet', progressiveLoad: true },
       });
       const entry = { anim, t0: performance.now(), ready: false };
@@ -461,9 +518,12 @@ class Gallery {
     this.#pending = this.#pending.filter((p) => p.key !== key);
     const entry = this.#playing.get(key);
     if (!entry) return;
-    try {
-      if (!entry.anim.isDestroyed) entry.anim.destroy();
-    } catch { /* noop */ }
+    if (entry.anim) {
+      try {
+        if (!entry.anim.isDestroyed) entry.anim.destroy();
+      } catch { /* noop */ }
+    }
+    entry.img?.remove();
     this.#playing.delete(key);
     this.#drain();
   }
@@ -478,16 +538,16 @@ class Gallery {
 
   /** 一个 rAF 驱动全部网格动画，30fps 手动步进 —— 几十格同屏也不卡 */
   #run() {
-    if (this.#raf || !this.#running || this.#playing.size === 0) return;
+    if (this.#raf || !this.#running || !this.#animated()) return;
 
     this.#lastTick = 0;
     const tick = (now) => {
       this.#raf = 0;
-      if (!this.#running || this.#playing.size === 0) return;
+      if (!this.#running || !this.#animated()) return;
       if (now - this.#lastTick >= 1000 / CELL_FPS) {
         this.#lastTick = now;
         this.#playing.forEach((entry) => {
-          if (!entry.ready || entry.anim.isDestroyed) return;
+          if (!entry.anim || !entry.ready || entry.anim.isDestroyed) return;
           const total = entry.anim.totalFrames || 1;
           const fps = entry.anim.frameRate || 60;
           const frame = (((now - entry.t0) / 1000) * fps) % total;
@@ -498,13 +558,19 @@ class Gallery {
     };
     this.#raf = requestAnimationFrame(tick);
   }
+
+  /** 同屏只剩图片时就不必转 rAF 了 */
+  #animated() {
+    for (const entry of this.#playing.values()) if (entry.anim) return true;
+    return false;
+  }
 }
 
 /* ═══════════════ 装配 ═══════════════ */
 const modal = $('modal');
 const stage = $('stage');
 const frame = $('stage-frame');
-const player = new LottiePlayer($('player'));
+const player = new MediaPlayer($('player'));
 const loader = new FileLoader({ input: $('file-input') });
 
 const controls = new Controls({
@@ -530,7 +596,7 @@ const controls = new Controls({
   },
 });
 
-const gallery = new Gallery({ onPick: (key) => openModal(key) });
+const gallery = new Gallery({ onPick: (key) => openModal(key), onSelect: syncBulk });
 
 /* ── 弹窗 + 历史路由 ── */
 let currentKey = '';
@@ -562,12 +628,12 @@ function hideModalUI() {
 function openModal(key) {
   if (modal.hidden) {
     showModalUI();
-    history.pushState({ key }, '', `#/${encodeURIComponent(key.split('/').pop())}`);
+    history.pushState({ key }, '', `#/${encodeURIComponent(gallery.findByKey(key)?.n || '')}`);
   } else if (key === currentKey) {
     toast('已经在看这个动画了');
     return;
   } else {
-    history.replaceState({ key }, '', `#/${encodeURIComponent(key.split('/').pop())}`);
+    history.replaceState({ key }, '', `#/${encodeURIComponent(gallery.findByKey(key)?.n || '')}`);
   }
   loadDemo(key);
 }
@@ -585,7 +651,8 @@ function closeModal() {
 }
 
 window.addEventListener('popstate', () => {
-  const key = history.state?.key || gallery.keyOf(gallery.find(parseHash()));
+  const item = gallery.find(parseHash());
+  const key = history.state?.key || (item ? keyOf(item) : '');
   if (!key || !gallery.findByKey(key)) {
     hideModalUI();
     return;
@@ -606,13 +673,18 @@ function loadDemo(key, { scroll = true } = {}) {
   if (!item) return;
   scrollOnNextLoad = scroll;
   pendingKey = key;
-  loader.loadUrl(`${item.base}/${item.n}.json`, item.n, item.p);
+  loader.loadUrl(`${item.base}/${fileOf(item)}`, {
+    name: item.n,
+    source: item.p,
+    bytes: item.b,
+    kind: item.t,
+  });
 }
 
 loader.addEventListener('load', (e) => {
-  const { animationData, name, source, bytes } = e.detail;
+  const { kind, animationData, url, name, source, bytes } = e.detail;
   if (modal.hidden) showModalUI(); // 拖入本地文件时也要弹出预览
-  player.load({ animationData, name, source, bytes });
+  player.load({ kind, animationData, url, name, source, bytes });
   currentKey = pendingKey;
   pendingKey = '';
   currentName = name;
@@ -669,7 +741,7 @@ async function copyText(text) {
 function navigate(dir) {
   const list = gallery.filtered;
   if (!list.length) return;
-  const index = list.findIndex((item) => `${item.s}/${item.n}` === currentKey);
+  const index = list.findIndex((item) => keyOf(item) === currentKey);
   const next = list[(index + dir + list.length) % list.length] ?? list[0];
   const key = `${next.s}/${next.n}`;
   history.replaceState({ key }, '', `#/${encodeURIComponent(next.n)}`);
@@ -704,9 +776,10 @@ function closeMenu(force = false) {
 $('gallery').addEventListener('contextmenu', (e) => {
   const cell = e.target.closest('.cell');
   if (!cell) return;
+  e.preventDefault();
+  if (gallery.selecting) return; // 已经在选，就别再叠一层菜单
   const item = gallery.findByKey(cell.dataset.key);
   if (!item) return;
-  e.preventDefault();
   menuKey = cell.dataset.key;
   openMenu(e.clientX, e.clientY, item);
 });
@@ -721,7 +794,8 @@ menu.addEventListener('click', async (e) => {
   if (btn.dataset.act === 'collect') await collect(item);
   if (btn.dataset.act === 'uncollect') await uncollect(item);
   if (btn.dataset.act === 'copy') await copyFile(item);
-  if (btn.dataset.act === 'delete') askDelete(item);
+  if (btn.dataset.act === 'bulk') startBulk(menuKey);
+  if (btn.dataset.act === 'delete') askDelete([item]);
 });
 
 /** 收藏：服务端把文件复制到 main/collect/ */
@@ -747,7 +821,7 @@ async function uncollect(item) {
     const res = await fetch('/api/uncollect', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ path: `main/collect/${item.n}.json` }),
+      body: JSON.stringify({ path: item.p }),
     });
     if (!res.ok) throw new Error(String(res.status));
     toast(`已取消收藏 ${item.n}`);
@@ -757,50 +831,92 @@ async function uncollect(item) {
   }
 }
 
-/* ── 删除：先确认，再让服务端删文件 ── */
+/* ── 删除：先确认，再让服务端删文件（单个和批量同一条路） ── */
 const confirmDlg = $('confirm');
-let pendingDelete = null;
+let pendingDelete = [];
 
-function askDelete(item) {
-  pendingDelete = item;
-  $('confirm-name').textContent = `${item.n}.json`;
-  $('confirm-path').textContent = item.p;
+function askDelete(items) {
+  if (!items.length) return;
+  pendingDelete = items;
+
+  const one = items.length === 1;
+  const names = items.map((item) => fileOf(item));
+  $('confirm-title').textContent = one ? '删除这个文件？' : `删除这 ${items.length} 个文件？`;
+  $('confirm-name').textContent =
+    names.length > 8 ? `${names.slice(0, 8).join('、')} 等 ${names.length} 个` : names.join('、');
+  $('confirm-path').hidden = !one;
+  if (one) $('confirm-path').textContent = items[0].p;
+  $('confirm-hint').textContent = one
+    ? '会从磁盘上直接删除，无法撤销。'
+    : `会从磁盘上直接删除这 ${items.length} 个文件，无法撤销。`;
+
   confirmDlg.showModal();
 }
 
-$('confirm-cancel').addEventListener('click', () => {
-  pendingDelete = null;
+function closeConfirm() {
+  pendingDelete = [];
   confirmDlg.close();
-});
+}
+
+$('confirm-cancel').addEventListener('click', closeConfirm);
 confirmDlg.addEventListener('click', (e) => {
-  if (e.target === confirmDlg) {
-    pendingDelete = null;
-    confirmDlg.close();
-  }
+  if (e.target === confirmDlg) closeConfirm();
 });
 
 $('confirm-ok').addEventListener('click', async () => {
-  const item = pendingDelete;
-  pendingDelete = null;
-  confirmDlg.close();
-  if (item) await removeItem(item);
+  const items = pendingDelete;
+  closeConfirm();
+  if (items.length) await removeItems(items);
 });
 
-async function removeItem(item) {
+async function removeItems(items) {
+  exitBulk(); // 删完这批，选择模式也就没意义了
   try {
     const res = await fetch('/api/delete', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ path: item.p }),
+      body: JSON.stringify({ paths: items.map((item) => item.p) }),
     });
     if (!res.ok) throw new Error(String(res.status));
+
+    const data = await res.json().catch(() => ({}));
+    const done = data.deleted?.length ?? items.length;
+    const failed = data.failed?.length ?? 0;
+    const label = items.length === 1 ? fileOf(items[0]) : `${done} 个文件`;
+
     lastManualRefresh = performance.now();
-    toast(`已删除 ${item.n}.json`);
+    toast(failed ? `已删除 ${label}，${failed} 个没删掉` : `已删除 ${label}`, failed ? 'error' : 'info');
     await gallery.refresh();
   } catch {
     toast('删除失败：需要 node main/server.mjs 启动', 'error');
   }
 }
+
+/* ── 批量选择工具条 ── */
+const bulkEl = $('bulk');
+const bulkCount = $('bulk-count');
+const bulkDelete = $('bulk-delete');
+
+/** 选中数一变就刷新这条：0 个时给一句引导，别让人对着空条发呆 */
+function syncBulk(count) {
+  bulkEl.hidden = !gallery.selecting;
+  bulkCount.textContent = count ? `已选 ${count} 个` : '点格子选择';
+  bulkDelete.disabled = count === 0;
+}
+
+function startBulk(key) {
+  gallery.startSelect(key);
+  syncBulk(gallery.pickedItems().length);
+}
+
+function exitBulk() {
+  gallery.stopSelect();
+  bulkEl.hidden = true;
+}
+
+$('bulk-all').addEventListener('click', () => gallery.pickAll());
+$('bulk-delete').addEventListener('click', () => askDelete(gallery.pickedItems()));
+$('bulk-cancel').addEventListener('click', exitBulk);
 
 /** 复制：把文件放进系统剪贴板（Windows 的「复制文件」），失败时按需退回另存 */
 async function copyFile(item, { fallback = true } = {}) {
@@ -820,7 +936,7 @@ async function copyFile(item, { fallback = true } = {}) {
     });
 
     if (res.ok) {
-      toast(`已复制 ${item.n}.json，可直接 Ctrl+V 粘贴`);
+      toast(`已复制 ${fileOf(item)}，可直接 Ctrl+V 粘贴`);
       return;
     }
     if (res.status !== 501 && res.status !== 404) {
@@ -851,16 +967,28 @@ document.addEventListener('keydown', (e) => {
 });
 
 /** 没有服务端剪贴板时的退路：保存对话框 / 下载 */
+const PICKER_TYPE = {
+  json: ['Lottie JSON', 'application/json'],
+  svg: ['SVG 图片', 'image/svg+xml'],
+  png: ['PNG 图片', 'image/png'],
+  jpg: ['JPEG 图片', 'image/jpeg'],
+  jpeg: ['JPEG 图片', 'image/jpeg'],
+  gif: ['GIF 图片', 'image/gif'],
+  webp: ['WebP 图片', 'image/webp'],
+};
+
 async function saveFile(item) {
-  const url = `${item.base}/${item.n}.json`;
+  const file = fileOf(item);
+  const ext = item.x || 'json';
+  const [label, mime] = PICKER_TYPE[ext] || ['文件', 'application/octet-stream'];
   try {
-    const blob = await (await fetch(url)).blob();
+    const blob = await (await fetch(`${item.base}/${file}`)).blob();
 
     if (window.showSaveFilePicker) {
       try {
         const handle = await window.showSaveFilePicker({
-          suggestedName: `${item.n}.json`,
-          types: [{ description: 'Lottie JSON', accept: { 'application/json': ['.json'] } }],
+          suggestedName: file,
+          types: [{ description: label, accept: { [mime]: [`.${ext}`] } }],
         });
         const writable = await handle.createWritable();
         await writable.write(blob);
@@ -874,10 +1002,10 @@ async function saveFile(item) {
 
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `${item.n}.json`;
+    a.download = file;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-    toast(`已保存 ${item.n}.json 到下载目录`);
+    toast(`已保存 ${file} 到下载目录`);
   } catch {
     toast('复制失败', 'error');
   }
@@ -948,7 +1076,7 @@ searchInput.addEventListener('keydown', (e) => {
     if (item) {
       hideSuggest();
       searchInput.blur();
-      openModal(`${item.s}/${item.n}`);
+      openModal(keyOf(item));
     }
   } else if (e.key === 'Escape') {
     hideSuggest();
@@ -970,7 +1098,7 @@ suggest.addEventListener('click', (e) => {
   if (!item) return;
   hideSuggest();
   searchInput.blur();
-  openModal(`${item.s}/${item.n}`);
+  openModal(keyOf(item));
 });
 
 let searchTimer = 0;
@@ -999,9 +1127,23 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
+  if (confirmDlg.open) return; // 确认框开着时交给它自己处理 Esc
+
   if (modal.hidden) {
+    if (e.key === 'Escape') {
+      if (gallery.selecting) exitBulk();
+      else toggleHelp(false);
+      return;
+    }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && gallery.selecting) {
+      const items = gallery.pickedItems();
+      if (items.length) {
+        e.preventDefault();
+        askDelete(items);
+      }
+      return;
+    }
     if (e.key === '?') toggleHelp($('help-pop').hidden);
-    if (e.key === 'Escape') toggleHelp(false);
     return;
   }
 
@@ -1154,7 +1296,7 @@ if (await gallery.mount()) {
   const initial = parseHash();
   const item = gallery.find(initial);
   if (item) {
-    const key = `${item.s}/${item.n}`;
+    const key = keyOf(item);
     history.replaceState({ key, root: true }, '', `#/${encodeURIComponent(item.n)}`);
     showModalUI();
     loadDemo(key, { scroll: false });

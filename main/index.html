@@ -66,7 +66,7 @@
     <label class="btn btn--primary" for="file-input">
       <svg class="icon"><use href="#i-open"/></svg><span>打开文件</span>
     </label>
-    <input class="sr-only" type="file" id="file-input" accept=".json,.lottie,application/json" multiple>
+    <input class="sr-only" type="file" id="file-input" accept=".json,.lottie,.svg,.png,.jpg,.jpeg,.gif,.webp,image/*,application/json" multiple>
   </div>
   <div class="suggest" id="suggest" role="listbox" aria-label="搜索建议" hidden></div>
 </header>
@@ -78,7 +78,7 @@
   <div class="gallery" id="gallery" role="listbox" aria-label="动画列表"></div>
   <p class="gallery__empty" id="gallery-empty" hidden>没有匹配的动画</p>
   <div class="sheet__empty" id="empty">
-    <p>把 <code>.json</code> / <code>.lottie</code> 拖进窗口即可预览，所有解析都在本地完成。</p>
+    <p>把 <code>.json</code> / <code>.lottie</code> / <code>svg</code> / <code>png</code> / <code>jpg</code> / <code>gif</code> / <code>webp</code> 拖进窗口即可预览，所有解析都在本地完成。</p>
   </div>
 </main>
 
@@ -163,14 +163,15 @@
   <button class="menu__item" role="menuitem" data-act="collect">收藏</button>
   <button class="menu__item" role="menuitem" data-act="copy">复制</button>
   <div class="menu__sep" role="separator"></div>
+  <button class="menu__item" role="menuitem" data-act="bulk">批量删除</button>
   <button class="menu__item menu__item--danger" role="menuitem" data-act="delete">删除</button>
 </div>
 
 <dialog class="confirm" id="confirm">
-  <h2>删除这个文件？</h2>
+  <h2 id="confirm-title">删除这个文件？</h2>
   <p class="confirm__name" id="confirm-name">—</p>
   <p class="confirm__path" id="confirm-path">—</p>
-  <p class="confirm__hint">会从磁盘上直接删除，无法撤销。</p>
+  <p class="confirm__hint" id="confirm-hint">会从磁盘上直接删除，无法撤销。</p>
   <div class="confirm__actions">
     <button class="btn btn--ghost" id="confirm-cancel">取消</button>
     <button class="btn btn--danger" id="confirm-ok">删除</button>
@@ -182,7 +183,7 @@
   <div class="drop__card">
     <svg class="icon"><use href="#i-drop"/></svg>
     <strong>松手即可预览</strong>
-    <span>.json / .lottie</span>
+    <span>.json / .lottie / svg · png · jpg · gif · webp</span>
   </div>
 </div>
 
@@ -203,6 +204,14 @@
 <div class="toast" id="toast" role="status" aria-live="polite">
   <svg class="icon toast__icon"><use href="#i-info"/></svg>
   <span id="toast-text"></span>
+</div>
+
+<!-- ── 批量选择工具条 ─────────────────────────────────────────── -->
+<div class="bulk" id="bulk" hidden role="toolbar" aria-label="批量操作">
+  <span class="bulk__count" id="bulk-count">已选 0 个</span>
+  <button class="bulk__btn" id="bulk-all">全选</button>
+  <button class="bulk__btn bulk__btn--danger" id="bulk-delete" disabled>删除</button>
+  <button class="bulk__btn" id="bulk-cancel">取消</button>
 </div>
 
 <script src="js/lottie.min.js"></script>

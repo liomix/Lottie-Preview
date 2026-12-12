@@ -18,6 +18,7 @@ import { basename, extname, join, normalize, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { buildIndex } from './tools/build-manifest.mjs';
+import { extOf, imageSize, isImage } from './lib/image-size.mjs';
 import { banner, info, ok, warn, fail, dim } from './lib/logger.mjs';
 
 const root = normalize(fileURLToPath(new URL('..', import.meta.url))).replace(/[\\/]+$/, ''); // 项目根（去掉尾部分隔符）
@@ -38,9 +39,15 @@ const MIME = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
 };
+
+/** 能被预览、收藏、复制的文件：Lottie 与常见图片 */
+const MEDIA_EXT = /\.(json|svg|png|jpe?g|gif|webp)$/i;
 
 const redirect = (res, location) => res.writeHead(302, { location }).end();
 const plain = (res, code, text) =>
@@ -48,12 +55,14 @@ const plain = (res, code, text) =>
 const json = (res, code, body) =>
   res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
 
-/** 读取请求体里的 { path } */
+/** 读取请求体里的 { path } / { paths } —— 批量删除可能带上千条路径，留足 256KB */
+const MAX_BODY = 256 * 1024;
+
 async function readPayload(req, res) {
   let body = '';
   for await (const chunk of req) {
     body += chunk;
-    if (body.length > 4096) {
+    if (body.length > MAX_BODY) {
       json(res, 413, { error: 'payload too large' });
       return null;
     }
@@ -69,7 +78,7 @@ async function readPayload(req, res) {
 /** 把相对路径安全地解析成项目内的绝对路径 */
 function resolveInside(raw, prefixes) {
   const rel = String(raw || '').replace(/\\/g, '/');
-  if (!prefixes.some((p) => rel.startsWith(p)) || rel.includes('..') || !rel.endsWith('.json')) return null;
+  if (!prefixes.some((p) => rel.startsWith(p)) || rel.includes('..') || !MEDIA_EXT.test(rel)) return null;
   const full = normalize(join(root, rel));
   return full.startsWith(root + sep) ? full : null;
 }
@@ -105,23 +114,31 @@ async function handleCollectList(res) {
   }
 
   const items = [];
-  for (const name of files.filter((f) => f.endsWith('.json'))) {
+  for (const name of files.filter((f) => MEDIA_EXT.test(f))) {
     const file = join(collectDir, name);
+    const size = (await statFile(file)).size;
+    const item = { n: name.replace(/\.[^.]+$/, ''), x: extOf(name), b: size };
+
+    if (isImage(name)) {
+      const { w, h } = imageSize(await readFile(file), item.x);
+      items.push({ ...item, t: 'image', w, h });
+      continue;
+    }
+
     let data = {};
     try {
       data = JSON.parse(await readFile(file, 'utf8'));
     } catch { /* 坏文件仍列出，交给前端报错 */ }
-    const size = (await statFile(file)).size;
     const fr = data.fr || 60;
     const frames = Math.max(0, (data.op || 0) - (data.ip || 0));
     items.push({
-      n: name.replace(/\.json$/i, ''),
+      ...item,
+      t: 'lottie',
       w: data.w || 0,
       h: data.h || 0,
       fr,
       f: frames,
       d: +(frames / fr).toFixed(2),
-      b: size,
     });
   }
 
@@ -197,26 +214,37 @@ async function handleUncollect(req, res) {
 }
 
 
-/** POST /api/delete —— 删掉一个本地动画文件（demo 或收藏夹） */
+/** POST /api/delete —— 删一个或一批：{ path } 或 { paths: [] } */
 async function handleDelete(req, res) {
   const payload = await readPayload(req, res);
   if (!payload) return;
 
-  const target = resolveInside(payload.path, ['demo/', 'main/collect/']);
-  if (!target) return json(res, 400, { error: 'invalid path' });
+  const list = (Array.isArray(payload.paths) ? payload.paths : [payload.path]).filter(Boolean);
+  if (!list.length) return json(res, 400, { error: 'no path' });
 
-  try {
-    await unlink(target);
-  } catch {
-    return json(res, 404, { error: 'not found' });
+  const deleted = [];
+  const failed = [];
+  for (const raw of list) {
+    const target = resolveInside(raw, ['demo/', 'main/collect/']);
+    if (!target) {
+      failed.push({ path: raw, error: 'invalid path' });
+      continue;
+    }
+    try {
+      await unlink(target);
+      deleted.push(raw);
+    } catch {
+      failed.push({ path: raw, error: 'not found' });
+    }
   }
 
-  ok(`删除 ${payload.path}`);
+  if (deleted.length) ok(`删除 ${deleted.length > 1 ? `${deleted.length} 个文件` : deleted[0]}`);
+  if (failed.length) warn(`${failed.length} 个没删掉`);
 
   // demo 里的文件由监听自动重建索引；这里立刻重建一次，页面不用等
-  if (String(payload.path).startsWith('demo/')) await rebuildIndex('delete');
+  if (deleted.some((path) => path.startsWith('demo/'))) await rebuildIndex('delete');
 
-  return json(res, 200, { ok: true, path: payload.path });
+  return json(res, deleted.length ? 200 : 404, { ok: deleted.length > 0, deleted, failed });
 }
 
 /* ── 索引自动重建 + 实时推送 ───────────────────────────────── */
@@ -267,7 +295,7 @@ function scheduleRebuild(reason) {
   debounceTimer = setTimeout(() => rebuildIndex(reason), 500);
 }
 
-/** 盯着 demo/：拖进来的文件夹、丢进去的 .json 都会触发重建 */
+/** 盯着 demo/：拖进来的文件夹、丢进去的动画 / 图片都会触发重建 */
 function watchDemo() {
   try {
     watch(demoDir, { recursive: true }, (_event, file) => {
@@ -277,7 +305,7 @@ function watchDemo() {
       }
       const rel = String(file).replace(/\\/g, '/');
       if (rel.endsWith('manifest.json')) return; // 自己写出来的，别自激
-      if (!rel.toLowerCase().endsWith('.json')) return;
+      if (!MEDIA_EXT.test(rel)) return;
       scheduleRebuild('watch');
     });
     info(`监听 ${dim(demoDir)}`);

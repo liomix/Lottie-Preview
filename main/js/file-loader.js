@@ -1,17 +1,20 @@
 /**
  * file-loader.js
- * 一切「拿到动画 JSON」的入口：拖拽、文件选择、URL 拉取。
- * 输出统一为 { animationData, name, bytes, source }，不关心怎么渲染。
+ * 一切「拿到要预览的东西」的入口：拖拽、文件选择、URL 拉取。
+ * 输出统一为 { kind, animationData | url, name, bytes, source }，不关心怎么渲染。
  *
  * 事件：load / error / dragging
  */
 
 const isLottieFile = (name) => /\.(json|lottie)$/i.test(name);
+const isImageFile = (name) => /\.(svg|png|jpe?g|gif|webp)$/i.test(name);
+const isMediaFile = (name) => isLottieFile(name) || isImageFile(name);
 const GZIP_MAGIC = [0x1f, 0x8b];
 
 export class FileLoader extends EventTarget {
   #input;
   #dragDepth = 0;
+  #objectUrl = '';
 
   constructor({ input, accept } = {}) {
     super();
@@ -70,10 +73,10 @@ export class FileLoader extends EventTarget {
   /* ── 读取 ─────────────────────────────────────────────────── */
   /** @param {File[]} files */
   async loadFiles(files) {
-    const candidates = files.filter((f) => isLottieFile(f.name) || /\.tgs$/i.test(f.name));
+    const candidates = files.filter((f) => isMediaFile(f.name) || /\.tgs$/i.test(f.name));
 
     if (!candidates.length) {
-      this.#error('只认识 .json / .lottie 文件');
+      this.#error('只认识 .json / .lottie / svg / png / jpg / gif / webp 文件');
       return;
     }
     if (candidates.length > 1) {
@@ -83,6 +86,13 @@ export class FileLoader extends EventTarget {
     }
 
     const file = candidates[0];
+    const name = file.name.replace(/\.[^.]+$/, '');
+
+    if (isImageFile(file.name)) {
+      this.#emitLoad({ kind: 'image', url: this.#blobUrl(file), name, bytes: file.size, source: '本地文件' });
+      return;
+    }
+
     try {
       const bytes = await file.slice(0, 2).arrayBuffer();
       if (new Uint8Array(bytes)[0] === GZIP_MAGIC[0] && new Uint8Array(bytes)[1] === GZIP_MAGIC[1]) {
@@ -92,37 +102,48 @@ export class FileLoader extends EventTarget {
 
       const text = await file.text();
       const animationData = this.#parse(text, file.name);
-      this.dispatchEvent(
-        new CustomEvent('load', {
-          detail: {
-            animationData,
-            name: file.name.replace(/\.(json|lottie)$/i, ''),
-            bytes: file.size,
-            source: '本地文件',
-          },
-        })
-      );
+      this.#emitLoad({ kind: 'lottie', animationData, name, bytes: file.size, source: '本地文件' });
     } catch (err) {
       this.#error(err.message || '文件读取失败');
     }
   }
 
-  /** 从 URL 载入（资源库点击走这里）；label 只用于界面展示 */
-  async loadUrl(url, name = '', label = '') {
+  /** 从 URL 载入（网格点击走这里）；图片不预读，直接交给 <img> */
+  async loadUrl(url, { name = '', source = '', bytes = 0, kind = '' } = {}) {
+    const label = name || decodeURIComponent(url.split('/').pop() || url);
+    const type = kind || (isImageFile(url) ? 'image' : 'lottie');
+
+    if (type === 'image') {
+      this.#emitLoad({ kind: 'image', url, name: label, bytes, source: source || url });
+      return;
+    }
+
     try {
       const res = await fetch(url);
       if (!res.ok) throw new Error(`请求失败 ${res.status}`);
       const text = await res.text();
-      const animationData = this.#parse(text, name || url);
-      const bytes = new Blob([text]).size;
-      this.dispatchEvent(
-        new CustomEvent('load', {
-          detail: { animationData, name: name || url.split('/').pop(), bytes, source: label || url },
-        })
-      );
+      const animationData = this.#parse(text, label);
+      this.#emitLoad({
+        kind: 'lottie',
+        animationData,
+        name: label,
+        bytes: bytes || new Blob([text]).size,
+        source: source || url,
+      });
     } catch (err) {
       this.#error(err.message || '无法读取该动画');
     }
+  }
+
+  /** 本地图片走 blob URL，换一个之前把上一个撤掉 */
+  #blobUrl(file) {
+    URL.revokeObjectURL(this.#objectUrl);
+    this.#objectUrl = URL.createObjectURL(file);
+    return this.#objectUrl;
+  }
+
+  #emitLoad(detail) {
+    this.dispatchEvent(new CustomEvent('load', { detail }));
   }
 
   #parse(text, name = '') {
