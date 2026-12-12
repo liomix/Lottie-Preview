@@ -30,7 +30,7 @@ const SETS_URL = `${DEMO_ROOT}/manifest.json`;
 const COLLECT_BASE = '/collect';
 const COLLECT_API = '/api/collect';
 const COPY_API = '/api/copy';
-const MAX_CELLS = 64;
+const MAX_CELLS = 96; // 同屏实例上限：屏幕内的永远挤得进来（挤掉屏幕外的），大方一点省得来回建
 const CELL_FPS = 30;
 
 /* ═══════════════ 提示条 ═══════════════ */
@@ -96,8 +96,10 @@ class Gallery {
   #byName = new Map();
   #cells = new Map();
   #playing = new Map();
-  #pending = [];
   #observer;
+  #onscreen; // 第二个视口观察器：只认真正落在可见区域里的格子
+  #visible = new Set(); // 正在被看见的格子 key —— 只有它们逐帧渲染
+  #resizer; // 画布尺寸跟着格子走
   #raf = 0;
   #lastTick = 0;
   #pausedAt = 0;
@@ -118,6 +120,23 @@ class Gallery {
       root: this.#sheet,
       rootMargin: '320px 0px',
     });
+    // 预加载范围比视口宽一圈，但只有真正可见的才逐帧渲染：
+    // 屏幕外那些先停住，滚回来时按时间轴直接跳到该在的那一帧
+    this.#onscreen = new IntersectionObserver((entries) => {
+      entries.forEach((item) => {
+        const cell = item.target.closest('.cell');
+        if (!cell) return;
+        const key = cell.dataset.key;
+        if (!item.isIntersecting) {
+          this.#visible.delete(key);
+          return;
+        }
+        this.#visible.add(key);
+        const entry = this.#playing.get(key);
+        if (entry) this.#paint(key, entry); // 立刻补一帧：滚进来的格子不该先空一下
+        this.#run(); // 全在屏幕外时循环会停，这里把它叫醒
+      });
+    }, { root: this.#sheet });
     this.#root.addEventListener('click', (e) => {
       const cell = e.target.closest('.cell');
       if (!cell) return;
@@ -128,6 +147,24 @@ class Gallery {
       const chip = e.target.closest('.chip');
       if (!chip || chip.dataset.path === this.#filter.path) return;
       this.goPath(chip.dataset.path);
+    });
+    // canvas 的像素尺寸是建实例时定的，容器尺寸一变就得重铺，否则会被 CSS 拉糊
+    //（顺带兜住「创建时容器还是 0×0」这种情况：尺寸一到位就自动补上）
+    this.#resizer = new ResizeObserver((entries) => {
+      for (const item of entries) {
+        const cell = item.target.closest('.cell');
+        const entry = cell && this.#playing.get(cell.dataset.key);
+        // 动画还没加载完时 lottie 内部还没有画布，这时候 resize() 会抛错，
+        // 一抛错同一批回调里剩下的格子就全被跳过了 —— 所以先等 ready
+        if (!entry?.ready || !entry.anim || entry.anim.isDestroyed) continue;
+        const { width, height } = item.contentRect;
+        if (entry.w === width && entry.h === height) continue; // 尺寸没变就别重铺
+        entry.w = width;
+        entry.h = height;
+        try {
+          entry.anim.resize();
+        } catch { /* 个别动画重铺失败不影响其它格子 */ }
+      }
     });
   }
 
@@ -337,7 +374,7 @@ class Gallery {
     if (!this.#cells.size && !this.#root.firstElementChild) {
       this.#root.innerHTML = this.#items.map((item, i) => this.#cellHTML(item, i)).join('');
       this.#cells = new Map([...this.#root.children].map((cell) => [cell.dataset.key, cell]));
-      this.#cells.forEach((cell) => this.#observer.observe(cell.querySelector('.cell__box')));
+      this.#cells.forEach((cell) => this.#observe(cell));
       return;
     }
 
@@ -365,17 +402,30 @@ class Gallery {
       if (cell === cursor) cursor = cursor.nextElementSibling;
       else this.#root.insertBefore(cell, cursor);
 
-      if (fresh) this.#observer.observe(cell.querySelector('.cell__box'));
+      if (fresh) this.#observe(cell);
     });
 
     for (const [key, cell] of this.#cells) {
       if (alive.has(key)) continue;
       this.#release(key);
-      this.#observer.unobserve(cell.querySelector('.cell__box'));
+      this.#unobserve(cell);
       cell.remove();
       this.#cells.delete(key);
       if (this.#active === key) this.#active = '';
     }
+  }
+
+  /** 两个观察器一起挂：一个管「提前建好」，一个管「真在不在看」 */
+  #observe(cell) {
+    const box = cell.querySelector('.cell__box');
+    this.#observer.observe(box);
+    this.#onscreen.observe(box);
+  }
+
+  #unobserve(cell) {
+    const box = cell.querySelector('.cell__box');
+    this.#observer.unobserve(box);
+    this.#onscreen.unobserve(box);
   }
 
   /** 收藏 / 取消收藏：只重拉收藏列表，网格就地更新 */
@@ -518,10 +568,13 @@ class Gallery {
 
   #acquire(cell) {
     const key = cell.dataset.key;
-    if (this.#playing.has(key) || this.#pending.some((p) => p.key === key)) return;
+    if (this.#playing.has(key)) return;
+
     if (this.#playing.size >= MAX_CELLS) {
-      this.#pending.push({ key, cell });
-      return;
+      // 满了就挤掉一个屏幕外的：看得见的永远优先，绝不把要看的格子放进队列干等
+      const victim = [...this.#playing.keys()].find((k) => !this.#visible.has(k));
+      if (!victim) return;
+      this.#release(victim);
     }
     this.#create(cell);
   }
@@ -552,14 +605,23 @@ class Gallery {
     try {
       const anim = window.lottie.loadAnimation({
         container: holder,
-        renderer: 'svg',
+        // 网格里几十个同时转：canvas 一次画完就行，SVG 每帧都要改一堆属性，
+        // 实测同一屏 35 个动画，CPU 差不多是一半。弹窗那边仍用 SVG，放大也清晰。
+        renderer: 'canvas',
         loop: false,
         autoplay: false,
         path: `${item.base}/${fileOf(item)}`,
-        rendererSettings: { preserveAspectRatio: 'xMidYMid meet', progressiveLoad: true },
+        rendererSettings: {
+          preserveAspectRatio: 'xMidYMid meet',
+          // 不要开 progressiveLoad：它和 canvas 渲染器撞在一起会给带预合成的动画抛 error，
+          // 那一格就再也画不出来。整份数据一次读完反而更稳，实例本来也是滚出去就销毁。
+          clearCanvas: true,
+          dpr: Math.min(window.devicePixelRatio || 1, 2), // 超过 2 倍只是在烧像素
+        },
       });
-      const entry = { anim, t0: performance.now(), ready: false };
+      const entry = { anim, box: holder, t0: performance.now(), ready: false };
       this.#playing.set(key, entry);
+      this.#resizer.observe(holder);
 
       const settle = () => {
         anim.removeEventListener('loaded', settle);
@@ -567,20 +629,25 @@ class Gallery {
         if (anim.isDestroyed) return;
         entry.ready = true;
         entry.t0 = performance.now();
+        this.#paint(key, entry); // 先画一帧，别让人对着空画布等下一个节拍
         this.#run();
       };
       anim.addEventListener('loaded', settle);
       anim.addEventListener('DOMLoaded', settle);
-      anim.addEventListener('error', () => this.#release(key));
+      // 已经画出来的动画偶尔也会补发 error（缺资源、特效不支持），别因此把整格拆了
+      anim.addEventListener('error', () => {
+        if (!entry.ready) this.#release(key);
+      });
     } catch {
       this.#release(key);
     }
   }
 
   #release(key) {
-    this.#pending = this.#pending.filter((p) => p.key !== key);
+    this.#visible.delete(key);
     const entry = this.#playing.get(key);
     if (!entry) return;
+    if (entry.box) this.#resizer.unobserve(entry.box);
     if (entry.anim) {
       try {
         if (!entry.anim.isDestroyed) entry.anim.destroy();
@@ -588,15 +655,15 @@ class Gallery {
     }
     entry.img?.remove();
     this.#playing.delete(key);
-    this.#drain();
   }
 
-  #drain() {
-    if (!this.#running) return;
-    while (this.#pending.length && this.#playing.size < MAX_CELLS) {
-      const next = this.#pending.shift();
-      if (next.cell.isConnected && !next.cell.hidden) this.#create(next.cell);
-    }
+  /** 把某一格画到时间轴上该在的那一帧（回放、可见、刚加载完都走这里） */
+  #paint(key, entry, now = performance.now()) {
+    const { anim } = entry;
+    if (!anim || !entry.ready || anim.isDestroyed) return;
+    const total = anim.totalFrames || 1;
+    const fps = anim.frameRate || 60;
+    anim.goToAndStop((((now - entry.t0) / 1000) * fps) % total, true);
   }
 
   /** 一个 rAF 驱动全部网格动画，30fps 手动步进 —— 几十格同屏也不卡 */
@@ -609,12 +676,9 @@ class Gallery {
       if (!this.#running || !this.#animated()) return;
       if (now - this.#lastTick >= 1000 / CELL_FPS) {
         this.#lastTick = now;
-        this.#playing.forEach((entry) => {
-          if (!entry.anim || !entry.ready || entry.anim.isDestroyed) return;
-          const total = entry.anim.totalFrames || 1;
-          const fps = entry.anim.frameRate || 60;
-          const frame = (((now - entry.t0) / 1000) * fps) % total;
-          entry.anim.goToAndStop(frame, true);
+        this.#playing.forEach((entry, key) => {
+          if (!this.#visible.has(key)) return;
+          this.#paint(key, entry, now);
         });
       }
       this.#raf = requestAnimationFrame(tick);
@@ -622,9 +686,11 @@ class Gallery {
     this.#raf = requestAnimationFrame(tick);
   }
 
-  /** 同屏只剩图片时就不必转 rAF 了 */
+  /** 同屏只剩图片、或者动画都在屏幕外时就不必转 rAF 了 */
   #animated() {
-    for (const entry of this.#playing.values()) if (entry.anim) return true;
+    for (const [key, entry] of this.#playing) {
+      if (entry.anim && this.#visible.has(key)) return true;
+    }
     return false;
   }
 }
