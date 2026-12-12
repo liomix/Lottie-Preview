@@ -107,6 +107,9 @@ class Gallery {
   #selecting = false;
   #picked = new Set();
   #onSelect = () => {};
+  #seq = 0; // 请求序号：并发刷新时只认最后一次，旧的直接丢掉
+  #stamp = ''; // 当前这份索引的 generatedAt，用来跳过重复推送
+  #inflight = null; // 正在跑的那次刷新
 
   constructor({ onPick, onSelect }) {
     this.#onPick = onPick;
@@ -154,10 +157,15 @@ class Gallery {
 
   /** 读 demo/manifest.json + 各集明细 + 收藏列表 */
   get sets() { return this.#sets; }
+  get stamp() { return this.#stamp; }
 
   /** 拉一遍分集索引与收藏列表 —— 动画都在这份索引里，一次请求就够 */
   async #fetchAll() {
-    const index = await (await fetch(SETS_URL, { cache: 'no-store' })).json();
+    // 两个请求互不依赖，一起发出去，别排队
+    const [index, collectItems] = await Promise.all([
+      fetch(SETS_URL, { cache: 'no-store' }).then((res) => res.json()),
+      fetchCollect(),
+    ]);
 
     const demoSets = (index.sets || []).map((set) => ({
       id: set.dir,
@@ -175,8 +183,7 @@ class Gallery {
       ap: absolute(root, `${item.s}/${fileOf(item)}`),
     }));
 
-    const collectItems = await fetchCollect();
-    return { demoSets, demoItems, collectItems };
+    return { demoSets, demoItems, collectItems, stamp: index.generatedAt || '' };
   }
 
   /** 默认分集：优先上次选的，否则选动画最多的那一集 */
@@ -189,16 +196,20 @@ class Gallery {
     return biggest?.id ?? 'collect';
   }
 
-  /** 写入数据并重建网格 */
-  #commit({ demoSets, demoItems, collectItems }) {
+  /** 写入数据并就地更新网格 */
+  #commit({ demoSets, demoItems, collectItems, stamp = '' }) {
+    this.#stamp = stamp;
     this.#collected = new Set(collectItems.map((item) => item.n));
     this.#sets = [{ id: 'collect', label: '收藏', parent: '', count: collectItems.length, total: collectItems.length }, ...demoSets];
     this.#items = [...demoItems, ...collectItems];
+
     this.#index();
     $('library-count').textContent = String(this.#items.length);
     $('empty').hidden = true;
     this.#renderChips();
-    this.#renderAll();
+    this.#patchCells();
+    this.applyFilter({ keepScroll: true });
+    if (this.#selecting) this.#syncPicked();
   }
 
   async mount() {
@@ -214,28 +225,30 @@ class Gallery {
     return true;
   }
 
-  /** 索引变动后重新拉取，保留当前分集与滚动位置 */
-  async refresh() {
-    const data = await this.#fetchAll();
-    if (!data.demoItems.length) return;
-    const keep = this.#filter.path;
-    if (!data.demoSets.some((s) => s.id === keep) && keep !== 'collect') {
-      this.#filter.path = this.#defaultSet(data.demoSets);
-    }
-    const scroll = this.#sheet.scrollTop;
-    this.#commit(data);
-    this.applyFilter({ keepScroll: true });
-    this.#restoreScroll(scroll);
+  /** 索引变动后重新拉取，保留当前分集与滚动位置；正在拉的话就一起等它 */
+  refresh() {
+    if (this.#inflight) return this.#inflight;
+    const task = this.#load(++this.#seq);
+    const wrapped = task.finally(() => {
+      if (this.#inflight === wrapped) this.#inflight = null;
+    });
+    this.#inflight = wrapped;
+    return wrapped;
   }
 
-  /** 重建 DOM 后高度还没算好，先触发一次布局再写回位置，否则会被浏览器夹到 0 */
-  #restoreScroll(top) {
-    if (!top) return;
-    void this.#sheet.offsetHeight;
-    this.#sheet.scrollTop = top;
-    if (this.#sheet.scrollTop !== top) {
-      requestAnimationFrame(() => { this.#sheet.scrollTop = top; });
+  async #load(token) {
+    const data = await this.#fetchAll();
+    if (token !== this.#seq) return; // 更晚的那次已经接手
+    const keep = this.#filter.path;
+    if (keep !== 'collect' && !data.demoSets.some((set) => set.id === keep)) {
+      this.#filter.path = this.#defaultSet(data.demoSets);
     }
+    this.#commit(data);
+  }
+
+  /** 手上这一次刷新跑完 —— 推送到达时先等它，免得同一份索引拉两遍 */
+  idle() {
+    return this.#inflight || Promise.resolve();
   }
 
   #index() {
@@ -257,6 +270,8 @@ class Gallery {
 
   /** 一级一行；当前路径每多一层带子集的父级，就再补一行（父级自己那格就是「全部」） */
   #renderChips() {
+    // 分集行可以横向滚动，重画完要把它滚回原处，否则收藏一下整行会跳回开头
+    const scrolls = [...this.#chips.children].map((row) => row.scrollLeft);
     const path = this.#filter.path;
     const chain = path === 'collect' ? ['collect'] : path.split('/');
     const rows = [
@@ -277,6 +292,12 @@ class Gallery {
     this.#chips.innerHTML = rows
       .map((html, i) => `<div class="chips${i ? ' chips--sub' : ''}" role="tablist">${html}</div>`)
       .join('');
+
+    if (scrolls.some(Boolean)) {
+      [...this.#chips.children].forEach((row, i) => {
+        if (scrolls[i]) row.scrollLeft = scrolls[i];
+      });
+    }
   }
 
   goPath(id) {
@@ -287,53 +308,87 @@ class Gallery {
     this.applyFilter();
   }
 
-  #renderAll() {
-    this.#resetCells();
-    // 一次性拼字符串再插入：上千格时比逐个 createElement 快一个数量级
-    this.#root.innerHTML = this.#items
-      .map((item, i) => {
-        const key = keyOf(item);
-        // 在 _ 后插入 <wbr>，长名字优先在词根处折行
-        const label = esc(item.n).replace(/_/g, '_<wbr>');
-        const marked = this.#collected.has(item.n) ? ' is-collected' : '';
-        return (
-          `<button class="cell${marked}" role="option" aria-selected="false" data-key="${esc(key)}" ` +
-          `data-path="${esc(item.s)}" style="animation-delay:${Math.min(i, 40) * 5}ms">` +
-          `<span class="cell__box"><span class="thumb"></span><span class="cell__tick"></span></span>` +
-          `<span class="cell__name">${label}</span></button>`
-        );
-      })
-      .join('');
-
-    this.#cells = new Map([...this.#root.children].map((cell) => [cell.dataset.key, cell]));
-    this.#cells.forEach((cell) => this.#observer.observe(cell.querySelector('.cell__box')));
-    if (this.#selecting) this.#syncPicked();
+  /** 一格的外壳；只有新建的格子才会走到这里，入场动画因此只播放一次 */
+  #cellHTML(item, i) {
+    const marked = this.#collected.has(item.n) ? ' is-collected' : '';
+    // 在 _ 后插入 <wbr>，长名字优先在词根处折行
+    const label = esc(item.n).replace(/_/g, '_<wbr>');
+    return (
+      `<button class="cell${marked}" role="option" aria-selected="false" data-key="${esc(keyOf(item))}" ` +
+      `data-path="${esc(item.s)}" style="animation-delay:${Math.min(i, 40) * 5}ms">` +
+      `<span class="cell__box"><span class="thumb"></span><span class="cell__tick"></span></span>` +
+      `<span class="cell__name">${label}</span></button>`
+    );
   }
 
-  #resetCells() {
-    this.#observer.disconnect();
-    this.#pending = [];
-    [...this.#playing.keys()].forEach((key) => this.#release(key));
-    this.#root.innerHTML = '';
-    this.#cells.clear();
-    this.#active = '';
+  #makeCell(item, i) {
+    const box = document.createElement('div');
+    box.innerHTML = this.#cellHTML(item, i);
+    return box.firstElementChild;
   }
 
-  /** 收藏后重新拉一遍收藏列表并重建网格 */
+  /**
+   * 就地更新网格：按 key 对齐，只新建缺的、挪动位置变了的、删掉没了的。
+   * 留在原位的格子还是原来那个节点 —— 里面的 Lottie 实例不会被销毁重建，
+   * 所以收藏、删除都不会闪，正在播的动画也不会从头再来。
+   */
+  #patchCells() {
+    // 首次渲染上千格：一次性拼字符串再插入，比逐个造节点快一个数量级
+    if (!this.#cells.size && !this.#root.firstElementChild) {
+      this.#root.innerHTML = this.#items.map((item, i) => this.#cellHTML(item, i)).join('');
+      this.#cells = new Map([...this.#root.children].map((cell) => [cell.dataset.key, cell]));
+      this.#cells.forEach((cell) => this.#observer.observe(cell.querySelector('.cell__box')));
+      return;
+    }
+
+    const alive = new Set();
+    let cursor = this.#root.firstElementChild;
+
+    this.#items.forEach((item, i) => {
+      const key = keyOf(item);
+      alive.add(key);
+
+      let cell = this.#cells.get(key);
+      let fresh = false;
+
+      if (cell) {
+        // 同一个文件：只同步「已收藏」这条边，别动里面的播放器
+        const marked = this.#collected.has(item.n);
+        if (cell.classList.contains('is-collected') !== marked) cell.classList.toggle('is-collected', marked);
+      } else {
+        cell = this.#makeCell(item, i);
+        this.#cells.set(key, cell);
+        fresh = true;
+      }
+
+      // 已在位就把光标推一格；顺序没变时这里什么都不会发生
+      if (cell === cursor) cursor = cursor.nextElementSibling;
+      else this.#root.insertBefore(cell, cursor);
+
+      if (fresh) this.#observer.observe(cell.querySelector('.cell__box'));
+    });
+
+    for (const [key, cell] of this.#cells) {
+      if (alive.has(key)) continue;
+      this.#release(key);
+      this.#observer.unobserve(cell.querySelector('.cell__box'));
+      cell.remove();
+      this.#cells.delete(key);
+      if (this.#active === key) this.#active = '';
+    }
+  }
+
+  /** 收藏 / 取消收藏：只重拉收藏列表，网格就地更新 */
   async reload() {
+    const token = ++this.#seq;
     const collectItems = await fetchCollect();
-    this.#collected = new Set(collectItems.map((item) => item.n));
-    this.#sets[0].count = collectItems.length;
-    this.#sets[0].total = collectItems.length;
-    this.#items = [...this.#items.filter((item) => item.s !== 'collect'), ...collectItems];
-    this.#index();
-
-    this.#renderChips();
-
-    const scroll = this.#sheet.scrollTop;
-    this.#renderAll();
-    this.applyFilter({ keepScroll: true });
-    this.#restoreScroll(scroll);
+    if (token !== this.#seq) return;
+    this.#commit({
+      demoSets: this.#sets.slice(1),
+      demoItems: this.#items.filter((item) => item.s !== 'collect'),
+      collectItems,
+      stamp: this.#stamp, // 收藏不影响素材索引，别把时间戳弄丢
+    });
   }
 
   setQuery(query) {
@@ -477,10 +532,8 @@ class Gallery {
     const holder = cell.querySelector('.thumb');
     if (!item || !holder) return;
 
-    const box = Math.max(24, (cell.querySelector('.cell__box').clientWidth || 100) - 16);
-    const ratio = item.w && item.h ? item.w / item.h : 1;
-    holder.style.width = `${(ratio >= 1 ? box : box * ratio).toFixed(1)}px`;
-    holder.style.height = `${(ratio >= 1 ? box / ratio : box).toFixed(1)}px`;
+    // 尺寸交给 CSS：格子是正方形，画布按 preserveAspectRatio / max-width 自己居中
+    // —— 不在这里读 clientWidth，省掉每建一格就强制一次布局
 
     // 图片：一张 <img> 就够，没有播放实例要维护
     if (item.t === 'image') {
@@ -1236,6 +1289,9 @@ document.addEventListener('visibilitychange', () => {
 let lastManualRefresh = 0;
 
 async function refreshSets(info = {}) {
+  await gallery.idle(); // 等手上那次刷新落地，再判断这份推送是不是已经吃过了
+  if (info.generatedAt && info.generatedAt === gallery.stamp) return;
+
   const before = new Set(gallery.sets.map((set) => set.id));
   try {
     await gallery.refresh();

@@ -12,13 +12,13 @@
  */
 import { createServer } from 'node:http';
 import { createReadStream, existsSync, statSync, watch } from 'node:fs';
-import { copyFile, mkdir, readdir, readFile, unlink, stat as statFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, unlink, stat as statFile } from 'node:fs/promises';
 import { exec, execFile } from 'node:child_process';
 import { basename, extname, join, normalize, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { buildIndex } from './tools/build-manifest.mjs';
-import { extOf, imageSize, isImage } from './lib/image-size.mjs';
+import { buildIndex, indexFromItems, readMeta, signatureOf, writeIndex } from './tools/build-manifest.mjs';
+import { extOf, isImage } from './lib/image-size.mjs';
 import { loadConfig } from './lib/config.mjs';
 import { banner, info, ok, warn, fail, dim } from './lib/logger.mjs';
 
@@ -56,6 +56,14 @@ const plain = (res, code, text) =>
 const json = (res, code, body) =>
   res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
 
+/** 客户端可能带一串 ETag（逗号分隔），也可能带 *；弱验证器前缀 W/ 不参与比较 */
+const matchesEtag = (header, etag) =>
+  Boolean(header) &&
+  header.split(',').some((tag) => {
+    const value = tag.trim();
+    return value === '*' || value.replace(/^W\//, '') === etag.replace(/^W\//, '');
+  });
+
 /** 读取请求体里的 { path } / { paths } —— 批量删除可能带上千条路径，留足 256KB */
 const MAX_BODY = 256 * 1024;
 
@@ -88,12 +96,14 @@ const MOUNTS = [
 /** 把 demo/x.json、collect/y.png 这类逻辑路径安全地落到磁盘上 */
 function resolveInside(raw) {
   const rel = String(raw || '').replace(/\\/g, '/');
-  if (!rel || rel.includes('..')) return null;
+  if (!rel) return null;
 
   const cut = rel.indexOf('/');
   const base = ROOTS[rel.slice(0, cut)];
   const inside = rel.slice(cut + 1);
   if (!base || !inside || !MEDIA_EXT.test(inside)) return null;
+  // 只拦真正的「上一级」段，文件名里带 .. 的是合法文件
+  if (inside.split('/').some((part) => part === '..')) return null;
 
   const full = normalize(join(base, inside));
   return full.startsWith(base + sep) ? full : null;
@@ -120,45 +130,49 @@ async function handleCollect(req, res) {
   return json(res, 200, { ok: true, name, path: `collect/${name}` });
 }
 
+/** 收藏文件的元信息缓存：文件名 → { z 大小, m 修改时间, meta } */
+const collectMeta = new Map();
+
+/** 一个收藏文件的元信息；大小和修改时间都没变就不再解析 */
+async function collectEntry(name) {
+  const file = join(collectDir, name);
+  let info;
+  try {
+    info = await statFile(file);
+  } catch {
+    return null; // 读列表途中被删了
+  }
+
+  const hit = collectMeta.get(name);
+  if (hit && hit.z === info.size && hit.m === info.mtimeMs) return { name, meta: hit.meta };
+
+  // 坏文件也照常列出，交给前端报错
+  const meta = (await readMeta(file, name)) || (isImage(name)
+    ? { t: 'image', w: 0, h: 0, b: info.size }
+    : { t: 'lottie', w: 0, h: 0, fr: 60, f: 0, d: 0, b: info.size });
+  collectMeta.set(name, { z: info.size, m: info.mtimeMs, meta });
+  return { name, meta };
+}
+
 /** GET /api/collect —— 收藏列表（带元信息，前端直接渲染） */
 async function handleCollectList(res) {
-  let files = [];
+  let names = [];
   try {
-    files = await readdir(collectDir);
+    names = (await readdir(collectDir)).filter((name) => MEDIA_EXT.test(name));
   } catch {
+    collectMeta.clear();
     return json(res, 200, { count: 0, items: [], root: collectDir });
   }
 
-  const items = [];
-  for (const name of files.filter((f) => MEDIA_EXT.test(f))) {
-    const file = join(collectDir, name);
-    const size = (await statFile(file)).size;
-    const item = { n: name.replace(/\.[^.]+$/, ''), x: extOf(name), b: size };
+  const entries = await Promise.all(names.map(collectEntry));
+  const alive = new Set(names);
+  for (const name of collectMeta.keys()) if (!alive.has(name)) collectMeta.delete(name);
 
-    if (isImage(name)) {
-      const { w, h } = imageSize(await readFile(file), item.x);
-      items.push({ ...item, t: 'image', w, h });
-      continue;
-    }
+  const items = entries
+    .filter(Boolean)
+    .map(({ name, meta }) => ({ n: name.replace(/\.[^.]+$/, ''), x: extOf(name), ...meta }))
+    .sort((a, b) => a.n.localeCompare(b.n));
 
-    let data = {};
-    try {
-      data = JSON.parse(await readFile(file, 'utf8'));
-    } catch { /* 坏文件仍列出，交给前端报错 */ }
-    const fr = data.fr || 60;
-    const frames = Math.max(0, (data.op || 0) - (data.ip || 0));
-    items.push({
-      ...item,
-      t: 'lottie',
-      w: data.w || 0,
-      h: data.h || 0,
-      fr,
-      f: frames,
-      d: +(frames / fr).toFixed(2),
-    });
-  }
-
-  items.sort((a, b) => a.n.localeCompare(b.n));
   return json(res, 200, { count: items.length, items, root: collectDir });
 }
 
@@ -238,27 +252,27 @@ async function handleDelete(req, res) {
   const list = (Array.isArray(payload.paths) ? payload.paths : [payload.path]).filter(Boolean);
   if (!list.length) return json(res, 400, { error: 'no path' });
 
-  const deleted = [];
-  const failed = [];
-  for (const raw of list) {
+  // 批量删除不该一个一个排队等：先全部发出去，再收结果
+  const results = await Promise.all(list.map(async (raw) => {
     const target = resolveInside(raw);
-    if (!target) {
-      failed.push({ path: raw, error: 'invalid path' });
-      continue;
-    }
+    if (!target) return { raw, error: 'invalid path' };
     try {
       await unlink(target);
-      deleted.push(raw);
+      return { raw, ok: true };
     } catch {
-      failed.push({ path: raw, error: 'not found' });
+      return { raw, error: 'not found' };
     }
-  }
+  }));
+
+  const deleted = results.filter((r) => r.ok).map((r) => r.raw);
+  const failed = results.filter((r) => !r.ok).map((r) => ({ path: r.raw, error: r.error }));
 
   if (deleted.length) ok(`删除 ${deleted.length > 1 ? `${deleted.length} 个文件` : deleted[0]}`);
   if (failed.length) warn(`${failed.length} 个没删掉`);
 
-  // demo 里的文件由监听自动重建索引；这里立刻重建一次，页面不用等
-  if (deleted.some((path) => path.startsWith('demo/'))) await rebuildIndex('delete');
+  // demo 里的文件直接在索引里划掉：重扫两千个动画要三秒，这里只要几毫秒
+  const demoGone = deleted.filter((path) => path.startsWith('demo/'));
+  if (demoGone.length) await dropFromIndex(demoGone);
 
   return json(res, deleted.length ? 200 : 404, { ok: deleted.length > 0, deleted, failed });
 }
@@ -269,6 +283,7 @@ let building = false;
 let queued = false;
 let debounceTimer = null;
 let lastSignature = '';
+let currentIndex = null; // 最近一次算好的整份索引，删除时就地改它
 
 function broadcast(payload) {
   const chunk = `event: index\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -290,10 +305,11 @@ async function rebuildIndex(reason) {
   building = true;
   try {
     const result = await buildIndex({ log: false, demoDir });
+    currentIndex = result.index;
     if (result.signature !== lastSignature) {
       lastSignature = result.signature;
       info(`索引重建 ${result.sets.filter((set) => !set.parent).length} 组 / ${result.sets.length} 分集 / ${result.total} 个 · ${reason}`);
-      broadcast({ sets: result.sets, total: result.total, reason });
+      broadcast({ sets: result.sets, total: result.total, generatedAt: result.index.generatedAt, reason });
     }
   } catch (err) {
     fail(`索引重建失败 ${err.message}`);
@@ -304,6 +320,27 @@ async function rebuildIndex(reason) {
       setTimeout(() => rebuildIndex('queue'), 80);
     }
   }
+}
+
+/** 删掉几个文件后不用重扫：在内存索引里划掉，重算分集，写盘，推给页面 */
+async function dropFromIndex(paths) {
+  if (!currentIndex) return rebuildIndex('delete');
+
+  const gone = new Set(paths);
+  const items = currentIndex.items.filter((item) => !gone.has(`demo/${item.s}/${item.n}.${item.x}`));
+  const index = indexFromItems(demoDir, items);
+
+  currentIndex = index;
+  lastSignature = signatureOf(index.sets);
+
+  try {
+    await writeIndex(demoDir, index);
+  } catch (err) {
+    warn(`索引写盘失败：${err.message}`);
+  }
+
+  info(`索引就地更新 ${index.sets.filter((set) => !set.parent).length} 组 / ${index.total} 个 · delete`);
+  broadcast({ sets: index.sets, total: index.total, generatedAt: index.generatedAt, reason: 'delete' });
 }
 
 function scheduleRebuild(reason) {
@@ -422,10 +459,20 @@ const server = createServer(async (req, res) => {
     }
   }
 
+  // no-cache = 每次都用验证器问一句「变了没」，没变就 304 空跑
+  // 没有 ETag 的话，滚出视口再滚回来的动画每次都要整份重下
+  const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+  if (matchesEtag(req.headers['if-none-match'], etag)) {
+    res.writeHead(304, { etag, 'cache-control': 'no-cache' }).end();
+    return;
+  }
+
   res.writeHead(200, {
     'content-type': MIME[extname(file)] || 'application/octet-stream',
     'content-length': stat.size,
     'cache-control': 'no-cache',
+    etag,
+    'last-modified': new Date(stat.mtimeMs).toUTCString(),
   });
   createReadStream(file).pipe(res);
 });

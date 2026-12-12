@@ -1,5 +1,6 @@
 # 依赖与本地缓存
 node_modules/
+.cache/
 .edge-profile/
 .shot*.png
 .DS_Store
