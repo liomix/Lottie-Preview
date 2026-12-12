@@ -32,12 +32,23 @@ export function loadConfig(root) {
   const exists = existsSync(file);
   let raw = {};
   let error = '';
+  let notice = '';
 
   if (exists) {
+    const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, ''); // 记事本爱加 BOM
     try {
-      raw = JSON.parse(readFileSync(file, 'utf8')) || {};
+      raw = JSON.parse(text) || {};
     } catch (err) {
-      error = `${CONFIG_NAME} 解析失败，全部改用默认目录：${err.message}`;
+      // Windows 路径直接粘进 JSON 会踩这个坑："D:\AAA\素材库" 里的 \A 是非法转义。
+      // 把不是合法转义的反斜杠当分隔符处理，能救回来的就别让用户白折腾。
+      const repaired = text.replace(/\\(?!["\\/bfnrtu])/g, '/');
+      try {
+        if (repaired === text) throw err;
+        raw = JSON.parse(repaired) || {};
+        notice = `${CONFIG_NAME} 里的反斜杠没转义（JSON 要 \\\\ 或 /），已按 / 解析；建议直接写成 "D:/AAA/素材库/A-demo"`;
+      } catch {
+        error = `${CONFIG_NAME} 解析失败，全部改用默认目录：${err.message}`;
+      }
     }
   }
 
@@ -54,6 +65,7 @@ export function loadConfig(root) {
     file,
     exists,
     error,
+    notice,
     demoDir: demo.dir,
     collectDir: collect.dir,
     custom: { demo: demo.custom, collect: collect.custom },

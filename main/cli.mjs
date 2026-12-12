@@ -366,6 +366,7 @@ function broadcastEnv() {
 
 async function rebuild() {
   if (config.error) warn(config.error);
+  if (config.notice) warn(config.notice);
   const result = await buildIndex({ log: false, demoDir: DEMO_DIR });
   ok(`索引重建完成：${result.sets.filter((set) => !set.parent).length} 组 / ${result.total} 个`);
 }
@@ -576,6 +577,7 @@ if (has('--stop') || word === 'stop') {
   const up = await isPortBusy();
   const { sets, total } = readCounts();
   if (config.error) warn(config.error);
+  if (config.notice) warn(config.notice);
   info(`服务 ${up ? '运行中' : '未启动'} ${up ? dim(URL_APP) : ''}`);
   if (up) info(`停止：关掉 ${accent('Lottie Preview')} 窗口（右上角 ×）`);
   info(`素材 ${dim(DEMO_DIR)}${config.custom.demo ? dim('  ← lottie.config.json') : dim('  (默认)')}`);

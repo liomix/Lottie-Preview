@@ -514,6 +514,7 @@ server.listen(port, () => {
   ]);
 
   if (config.error) warn(config.error);
+  if (config.notice) warn(config.notice);
   if (!existsSync(demoDir)) warn(`素材目录不存在：${demoDir}`);
 
   // 收藏目录可以以后才建，先建出来，页面一打开就是可用的
