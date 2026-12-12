@@ -225,12 +225,15 @@ kbd {
 .icon-btn--play[data-state="playing"] .icon--play { display: none; }
 .icon-btn--play[data-state="playing"] .icon--pause { display: block; }
 
-/* ── 6. 动画集 chips ────────────────────────────────────────── */
+/* ── 6. 动画集 chips（一级一组，子集另起一行） ──────────────── */
+.nav {
+  display: grid; gap: 6px;
+  padding: 12px 22px 10px;
+  border-bottom: 1px solid var(--line);
+}
 .chips {
   display: flex; gap: 6px;
-  padding: 12px 22px 10px;
   overflow-x: auto; scrollbar-width: none;
-  border-bottom: 1px solid var(--line);
 }
 .chips::-webkit-scrollbar { display: none; }
 
@@ -249,6 +252,18 @@ kbd {
 .chip:hover { color: var(--text); border-color: var(--line-strong); }
 .chip.is-on { background: var(--accent-wash); border-color: rgba(42, 171, 238, .45); color: var(--accent-2); }
 .chip.is-on span { color: inherit; opacity: .75; }
+
+/* 子集一行：不描边、字号略小，读起来是下一级而不是并列 */
+.chips--sub .chip {
+  height: 24px; padding: 0 9px;
+  background: none; border-color: transparent;
+  font-size: 11.5px;
+}
+.chips--sub .chip span { font-size: 9.5px; }
+.chips--sub .chip:hover { background: var(--surface-2); border-color: transparent; }
+.chips--sub .chip.is-on { background: var(--accent-wash); border-color: transparent; }
+.chips--sub .chip:first-child { color: var(--faint); }
+.chips--sub .chip:first-child.is-on { color: var(--accent-2); }
 
 /* ── 7. 整屏网格 ─────────────────────────────────────────────── */
 .sheet {
@@ -673,6 +688,7 @@ html[data-protocol="file"] label[for="file-input"] { opacity: .4; pointer-events
   .gallery { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 18px 12px; }
   .bar { padding: 12px 16px 10px; gap: 12px; }
   .sheet { padding: 14px 16px 32px; }
+  .nav { padding: 10px 16px 8px; }
   .dialog__stats span:nth-child(n+5) { display: none; }
 }
 

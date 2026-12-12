@@ -9,7 +9,7 @@
  *   node main/cli.mjs --status      查看状态
  */
 import { spawn, execFile } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,7 +37,8 @@ const has = (flag) => argv.includes(flag);
 function readCounts() {
   try {
     const index = JSON.parse(readFileSync(join(DEMO_DIR, 'manifest.json'), 'utf8'));
-    return { sets: index.sets?.length ?? 0, total: index.total ?? 0 };
+    const sets = (index.sets || []).filter((set) => !set.parent).length;
+    return { sets, total: index.total ?? 0 };
   } catch {
     return { sets: 0, total: 0 };
   }
@@ -59,7 +60,9 @@ function isPortBusy() {
 
 let registered = false;
 
+const compatDir = () => join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps');
 const inCurrentPath = () => (process.env.PATH || '').toLowerCase().includes(BIN_DIR.toLowerCase());
+const compatInPath = () => (process.env.PATH || '').toLowerCase().includes(compatDir().toLowerCase());
 
 /** lp 是否已注册：文件在，且用户 PATH（持久值）包含所在目录 */
 async function detectRegistered() {
@@ -101,19 +104,122 @@ async function startServer() {
   child.on('exit', (code) => process.exit(code ?? 0));
 }
 
+/**
+ * 往 PowerShell 配置文件里写一个 lp 函数（带标记块，可重复执行）。
+ * PowerShell 不会把 PATH 里的 .ps1 当命令搜索，profile 函数才是稳的做法。
+ */
+function installProfile() {
+  const docs = join(process.env.USERPROFILE || homedir(), 'Documents');
+  const targets = [join(docs, 'WindowsPowerShell', 'Microsoft.PowerShell_profile.ps1')];
+  const ps7Dir = join(docs, 'PowerShell');
+  if (existsSync(ps7Dir)) targets.push(join(ps7Dir, 'Microsoft.PowerShell_profile.ps1'));
+
+  const nodeExe = process.execPath.replace(/'/g, "''");
+  const serverPath = join(here, 'server.mjs').replace(/'/g, "''");
+  const block = [
+    '# >>> Lottie Preview >>>',
+    'function lp {',
+    `  & '${nodeExe}' '${serverPath}' --open @args`,
+    '}',
+    '# <<< Lottie Preview <<<',
+  ].join('\n');
+
+  const written = [];
+  for (const file of targets) {
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      const old = existsSync(file) ? readFileSync(file, 'utf8') : '';
+      const cleaned = old.replace(/# >>> Lottie Preview >>>[\s\S]*?# <<< Lottie Preview <<<\n?/g, '');
+      const gap = cleaned && !cleaned.endsWith('\n') ? '\n' : '';
+      writeFileSync(file, `${cleaned}${gap}${block}\n`, 'utf8');
+      written.push(file);
+    } catch (err) {
+      warn(`写入 PowerShell 配置失败 ${file}：${String(err.message).split('\n')[0]}`);
+    }
+  }
+  return written;
+}
+
 async function registerShortcut() {
   mkdirSync(BIN_DIR, { recursive: true });
 
   const server = join(here, 'server.mjs');
-  // 三种终端都能命中：cmd/PowerShell 走 .cmd，PowerShell 可直接跑 .ps1，Git Bash 走无扩展名脚本
-  writeFileSync(LP_CMD, `@echo off\r\nnode "${server}" --open %*\r\n`, 'utf8');
-  writeFileSync(join(BIN_DIR, 'lp.ps1'), `node "${server}" --open @args\n`, 'utf8');
+  const serverPosix = server.replace(/\\/g, '/');
+
+  // 三种终端都能命中：cmd/PowerShell 走 .cmd，PowerShell 可直接跑 .ps1，Git Bash 走无扩展名脚本。
+  // 每个启动器都先输出一行，避免「跑没跑」都看不出来。
+  writeFileSync(
+    LP_CMD,
+    [
+      '@echo off',
+      'setlocal',
+      'where node >nul 2>nul',
+      'if errorlevel 1 (',
+      '  echo [ERROR] Node.js not found in PATH. Install Node 20+ first.',
+      '  pause',
+      '  exit /b 1',
+      ')',
+      'echo [INFO] Lottie Preview - starting service...',
+      `node "${server}" --open %*`,
+      'set "code=%errorlevel%"',
+      'if not "%code%"=="0" (',
+      '  echo [ERROR] server exited with code %code%',
+      '  pause',
+      ')',
+      '',
+    ].join('\r\n'),
+    'utf8'
+  );
+
+  writeFileSync(
+    join(BIN_DIR, 'lp.ps1'),
+    [
+      "if (-not (Get-Command node -ErrorAction SilentlyContinue)) {",
+      "  Write-Host '[ERROR] Node.js not found in PATH. Install Node 20+ first.'",
+      '  exit 1',
+      '}',
+      "Write-Host '[INFO] Lottie Preview - starting service...'",
+      `node "${server}" --open @args`,
+      '',
+    ].join('\n'),
+    'utf8'
+  );
+
   const sh = join(BIN_DIR, 'lp');
-  writeFileSync(sh, `#!/bin/sh\nexec node "${server.replace(/\\/g, '/')}" --open "$@"\n`, 'utf8');
+  writeFileSync(
+    sh,
+    [
+      '#!/bin/sh',
+      'if ! command -v node >/dev/null 2>&1; then',
+      '  echo "[ERROR] Node.js not found in PATH"',
+      '  exit 1',
+      'fi',
+      'echo "[INFO] Lottie Preview - starting service..."',
+      `exec node "${serverPosix}" --open "$@"`,
+      '',
+    ].join('\n'),
+    'utf8'
+  );
   try {
     chmodSync(sh, 0o755);
   } catch { /* Windows 上 chmod 可能无效，忽略 */ }
   info(`已写入 ${dim(BIN_DIR)}`);
+
+  const profiles = installProfile();
+  for (const file of profiles) info(`已写入 PowerShell 配置 ${dim(file)}`);
+
+  // WindowsApps 本来就在几乎所有终端的 PATH 里，放一份进去，旧窗口也能立刻用
+  const compatDir = join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps');
+  if (existsSync(compatDir)) {
+    try {
+      copyFileSync(LP_CMD, join(compatDir, 'lp.cmd'));
+      copyFileSync(sh, join(compatDir, 'lp'));
+      chmodSync(join(compatDir, 'lp'), 0o755);
+      info(`已在 ${dim(compatDir)} 放一份（该目录本来就在 PATH 里，旧终端也认）`);
+    } catch {
+      warn('系统兜底目录不可写，已跳过（不影响 PATH 方式）');
+    }
+  }
 
   registered = await detectRegistered();
   if (registered) {
@@ -148,9 +254,12 @@ async function registerShortcut() {
   broadcastEnv();
   process.env.PATH = `${process.env.PATH};${BIN_DIR}`;
 
-  info(`当前终端已有 PATH 的，直接输入 ${accent('lp')} 即可`);
-  info(`当前终端是旧环境的话，先跑一次：${dim(`"${LP_CMD}"`)}`);
-  info('或者关掉这个窗口，重新开一个终端再输入 lp');
+  if (inCurrentPath() || compatInPath()) {
+    info(`现在就能用：直接输入 ${accent('lp')}`);
+  } else {
+    info(`当前终端连兜底目录都不在 PATH 里，先跑一次：${dim(`"${LP_CMD}"`)}`);
+    info('或者关掉这个窗口，重新开一个终端再输入 lp');
+  }
 }
 
 /** 广播 WM_SETTINGCHANGE，让之后新开的终端拿到新 PATH */
@@ -171,7 +280,7 @@ function broadcastEnv() {
 
 async function rebuild() {
   const info2 = await buildIndex({ log: false });
-  ok(`索引重建完成：${info2.sets.length} 组 / ${info2.total} 个`);
+  ok(`索引重建完成：${info2.sets.filter((set) => !set.parent).length} 组 / ${info2.total} 个`);
 }
 
 function openFolder(target) {
@@ -221,8 +330,8 @@ function frame() {
   lines.push(`  ${dim('动画')}  ${counts.sets} 组 · ${counts.total} 个`);
   lines.push(`  ${dim('快捷')}  ${
     !registered ? dim('lp 未注册')
-    : inCurrentPath() ? green('lp 已注册')
-    : `${green('lp 已注册')} ${dim('（当前终端还是旧环境）')}`
+    : (inCurrentPath() || compatInPath()) ? green('lp 已注册')
+    : `${green('lp 已注册')} ${dim('（当前终端需要重开）')}`
   }`);
   lines.push(`  ${rule}`);
 
@@ -367,11 +476,14 @@ if (has('--start')) {
   info(`动画 ${sets} 组 / ${total} 个`);
   registered = await detectRegistered();
   if (!registered) info('快捷 lp 未注册（菜单里可以注册）');
-  else if (inCurrentPath()) info('快捷 lp 已注册，直接输入 lp 可用');
-  else warn('快捷 lp 已注册，但当前终端 PATH 是旧的：新开一个终端，或先直接运行 lp.cmd');
+  else if (inCurrentPath() || compatInPath()) info('快捷 lp 已注册，直接输入 lp 可用');
+  else warn('快捷 lp 已注册，但当前终端 PATH 里没有它：新开终端，或直接运行 lp.cmd');
 } else if (has('--doctor')) {
   const files = ['lp', 'lp.cmd', 'lp.ps1'].map((f) => [f, existsSync(join(BIN_DIR, f))]);
   info(`目录 ${dim(BIN_DIR)}`);
+  const compat = join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps');
+  const compatOk = existsSync(join(compat, 'lp.cmd'));
+  info(`兜底目录 ${dim(compat)} ${compatOk ? dim('已放一份') : dim('未放')}`);
   for (const [name, okFile] of files) {
     if (okFile) ok(`启动器 ${name} 存在`);
     else warn(`启动器 ${name} 缺失（运行 --register 重新生成）`);
@@ -381,8 +493,11 @@ if (has('--start')) {
   else warn('用户 PATH 未包含该目录，运行 --register');
 
   if (inCurrentPath()) ok('当前终端可以直接输入 lp');
-  else {
-    warn('当前终端的 PATH 是旧的（PATH 只在进程启动时读取一次）');
+  else if (compatInPath()) {
+    ok('当前终端的 PATH 是旧值，但兜底目录在里面，lp 依然可用');
+    info('新开的终端会自动使用正式目录，效果一样');
+  } else {
+    warn('当前终端既没有新目录，也没有兜底目录');
     info(`立刻可用：${dim(`"${LP_CMD}"`)}`);
     info('或者新开一个终端再输入 lp');
   }

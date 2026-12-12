@@ -248,7 +248,7 @@ async function rebuildIndex(reason) {
     const result = await buildIndex({ log: false });
     if (result.signature !== lastSignature) {
       lastSignature = result.signature;
-      info(`索引重建 ${result.sets.length} 组 / ${result.total} 个 · ${reason}`);
+      info(`索引重建 ${result.sets.filter((set) => !set.parent).length} 组 / ${result.sets.length} 分集 / ${result.total} 个 · ${reason}`);
       broadcast({ sets: result.sets, total: result.total, reason });
     }
   } catch (err) {

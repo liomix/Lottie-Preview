@@ -11,6 +11,9 @@ import { FileLoader } from './file-loader.js';
 import { Controls } from './controls.js';
 
 const $ = (id) => document.getElementById(id);
+/** 拼 HTML 时的转义：文件名里偶尔有 & ' " 之类 */
+const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const esc = (value) => String(value).replace(/[&<>"']/g, (c) => ESCAPES[c]);
 const DEMO_ROOT = '../demo';
 const SETS_URL = `${DEMO_ROOT}/manifest.json`;
 const COLLECT_BASE = 'collect'; // 相对 /main/，实际就是 main/collect
@@ -73,11 +76,12 @@ class Gallery {
   #sheet = $('sheet');
   #onPick;
 
-  #sets = [];
+  #sets = []; // 扁平分集：{ id, label, parent, count, total }
   #items = [];
   #collected = new Set();
   #byKey = new Map();
   #byName = new Map();
+  #byId = new Map();
   #cells = new Map();
   #playing = new Map();
   #pending = [];
@@ -87,7 +91,7 @@ class Gallery {
   #pausedAt = 0;
   #running = true;
   #active = '';
-  #filter = { set: 'collect', query: '' };
+  #filter = { path: 'collect', query: '' };
 
   constructor({ onPick }) {
     this.#onPick = onPick;
@@ -101,17 +105,20 @@ class Gallery {
     });
     this.#chips.addEventListener('click', (e) => {
       const chip = e.target.closest('.chip');
-      if (!chip || chip.dataset.set === this.#filter.set) return;
-      this.setSet(chip.dataset.set);
+      if (!chip || chip.dataset.path === this.#filter.path) return;
+      this.goPath(chip.dataset.path);
     });
   }
 
   get items() { return this.#items; }
 
+  /** 当前路径下的动画：父分集把整棵子树的都算进来 */
   get filtered() {
     const q = this.#filter.query.trim().toLowerCase();
     if (q) return this.#items.filter((item) => item.n.toLowerCase().includes(q));
-    return this.#items.filter((item) => item.s === this.#filter.set);
+    const path = this.#filter.path;
+    if (path === 'collect') return this.#items.filter((item) => item.s === 'collect');
+    return this.#items.filter((item) => item.s === path || item.s.startsWith(`${path}/`));
   }
 
   /** 搜索建议：全局匹配，前缀优先 */
@@ -133,24 +140,40 @@ class Gallery {
   /** 拉一遍全部分集与收藏，返回还没写进实例的数据 */
   async #fetchAll() {
     const index = await (await fetch(SETS_URL, { cache: 'no-store' })).json();
+    const demoSets = (index.sets || []).map((set) => ({
+      id: set.dir,
+      label: set.label || set.dir,
+      parent: set.parent || '',
+      count: set.count || 0,
+      total: set.total ?? set.count ?? 0,
+    }));
+
+    // 只有自己直接放着动画的目录才有明细；纯分组目录（如 Telegram-Sticker）跳过
     const demoItems = [];
-    const demoSets = [];
-    for (const set of index.sets || []) {
-      try {
-        const manifest = await (await fetch(`${DEMO_ROOT}/${set.dir}/manifest.json`)).json();
-        demoSets.push({ id: set.dir, label: set.label || set.dir, count: manifest.count });
-        manifest.items.forEach((item) =>
-          demoItems.push({
-            ...item,
-            s: set.dir,
-            base: `${DEMO_ROOT}/${set.dir}`,
-            p: `demo/${set.dir}/${item.n}.json`,
-          })
-        );
-      } catch {
-        console.warn('动画集读取失败:', set.dir);
-      }
-    }
+    await Promise.all(
+      demoSets
+        .filter((set) => set.count > 0)
+        .map(async (set) => {
+          try {
+            const manifest = await (await fetch(`${DEMO_ROOT}/${set.id}/manifest.json`)).json();
+            manifest.items.forEach((item) =>
+              demoItems.push({
+                ...item,
+                s: set.id,
+                base: `${DEMO_ROOT}/${set.id}`,
+                p: `demo/${set.id}/${item.n}.json`,
+              })
+            );
+          } catch {
+            console.warn('动画集读取失败:', set.id);
+          }
+        })
+    );
+
+    // 并行拉取会打乱顺序，按索引里的分集顺序 + 名字排回来
+    const rank = new Map(demoSets.map((set, i) => [set.id, i]));
+    demoItems.sort((a, b) => rank.get(a.s) - rank.get(b.s) || a.n.localeCompare(b.n));
+
     const collectItems = await fetchCollect();
     return { demoSets, demoItems, collectItems };
   }
@@ -161,14 +184,15 @@ class Gallery {
     try { saved = localStorage.getItem('lp-set') || ''; } catch { /* 忽略 */ }
     if (saved && (saved === 'collect' || demoSets.some((s) => s.id === saved))) return saved;
 
-    const biggest = [...demoSets].sort((a, b) => b.count - a.count || a.id.localeCompare(b.id))[0];
+    const biggest = [...demoSets].sort((a, b) => b.total - a.total || a.id.localeCompare(b.id))[0];
     return biggest?.id ?? 'collect';
   }
 
   /** 写入数据并重建网格 */
   #commit({ demoSets, demoItems, collectItems }) {
     this.#collected = new Set(collectItems.map((item) => item.n));
-    this.#sets = [{ id: 'collect', label: '收藏', count: collectItems.length }, ...demoSets];
+    this.#sets = [{ id: 'collect', label: '收藏', parent: '', count: collectItems.length, total: collectItems.length }, ...demoSets];
+    this.#byId = new Map(this.#sets.map((set) => [set.id, set]));
     this.#items = [...demoItems, ...collectItems];
     this.#index();
     $('library-count').textContent = String(this.#items.length);
@@ -185,7 +209,7 @@ class Gallery {
       return false;
     }
     if (!data.demoItems.length) return false;
-    this.#filter.set = this.#defaultSet(data.demoSets);
+    this.#filter.path = this.#defaultSet(data.demoSets);
     this.#commit(data);
     return true;
   }
@@ -194,14 +218,24 @@ class Gallery {
   async refresh() {
     const data = await this.#fetchAll();
     if (!data.demoItems.length) return;
-    const keep = this.#filter.set;
-    if (!this.#sets.some((s) => s.id === keep)) {
-      this.#filter.set = this.#defaultSet(data.demoSets);
+    const keep = this.#filter.path;
+    if (!data.demoSets.some((s) => s.id === keep) && keep !== 'collect') {
+      this.#filter.path = this.#defaultSet(data.demoSets);
     }
     const scroll = this.#sheet.scrollTop;
     this.#commit(data);
-    this.applyFilter();
-    this.#sheet.scrollTop = scroll;
+    this.applyFilter({ keepScroll: true });
+    this.#restoreScroll(scroll);
+  }
+
+  /** 重建 DOM 后高度还没算好，先触发一次布局再写回位置，否则会被浏览器夹到 0 */
+  #restoreScroll(top) {
+    if (!top) return;
+    void this.#sheet.offsetHeight;
+    this.#sheet.scrollTop = top;
+    if (this.#sheet.scrollTop !== top) {
+      requestAnimationFrame(() => { this.#sheet.scrollTop = top; });
+    }
   }
 
   #index() {
@@ -213,47 +247,65 @@ class Gallery {
     });
   }
 
+  /** 子集 */
+  #children(id) { return this.#sets.filter((set) => set.parent === id); }
+
+  #chip({ id, label, total = 0 }, active) {
+    const on = id === active;
+    return `<button class="chip${on ? ' is-on' : ''}" data-path="${esc(id)}" role="tab" aria-selected="${on}">${esc(label)}<span>${total}</span></button>`;
+  }
+
+  /** 一级一行；当前路径每有一层带子集的父级，就再补一行（首格是「全部」） */
   #renderChips() {
-    this.#chips.innerHTML = this.#sets
-      .map(
-        (s) =>
-          `<button class="chip${s.id === this.#filter.set ? ' is-on' : ''}" data-set="${s.id}" role="tab" aria-selected="${s.id === this.#filter.set}">${s.label}<span>${s.count}</span></button>`
-      )
+    const path = this.#filter.path;
+    const chain = path === 'collect' ? ['collect'] : path.split('/');
+    const rows = [
+      this.#sets
+        .filter((set) => !set.parent)
+        .map((set) => this.#chip(set, chain[0]))
+        .join(''),
+    ];
+
+    for (let i = 0; i < chain.length; i++) {
+      const id = chain.slice(0, i + 1).join('/');
+      const kids = this.#children(id);
+      if (!kids.length) break;
+
+      const active = chain[i + 1] ? chain.slice(0, i + 2).join('/') : id;
+      const total = this.#byId.get(id)?.total ?? 0;
+      rows.push([this.#chip({ id, label: '全部', total }, active), ...kids.map((set) => this.#chip(set, active))].join(''));
+    }
+
+    this.#chips.innerHTML = rows
+      .map((html, i) => `<div class="chips${i ? ' chips--sub' : ''}" role="tablist">${html}</div>`)
       .join('');
   }
 
-  setSet(id) {
-    this.#filter.set = id;
+  goPath(id) {
+    this.#filter.path = id;
     try { localStorage.setItem('lp-set', id); } catch { /* 隐私模式忽略 */ }
-    this.#chips.querySelectorAll('.chip').forEach((el) => {
-      const on = el.dataset.set === id;
-      el.classList.toggle('is-on', on);
-      el.setAttribute('aria-selected', String(on));
-    });
+    this.#renderChips();
     this.applyFilter();
   }
 
   #renderAll() {
     this.#resetCells();
-    const frag = document.createDocumentFragment();
-    this.#items.forEach((item, i) => {
-      const key = `${item.s}/${item.n}`;
-      const cell = document.createElement('button');
-      cell.className = 'cell';
-      cell.dataset.key = key;
-      cell.dataset.name = item.n;
-      cell.dataset.set = item.s;
-      cell.setAttribute('role', 'option');
-      cell.setAttribute('aria-selected', 'false');
-      cell.title = `${item.p} · ${item.w}×${item.h} · ${item.d}s`;
-      cell.style.animationDelay = `${Math.min(i, 40) * 5}ms`;
-      // 在 _ 后插入 <wbr>，长名字优先在词根处折行
-      const label = item.n.replace(/_/g, '_<wbr>');
-      cell.innerHTML = `<span class="cell__box"><span class="thumb"></span></span><span class="cell__name">${label}</span>`;
-      this.#cells.set(key, cell);
-      frag.append(cell);
-    });
-    this.#root.append(frag);
+    // 一次性拼字符串再插入：上千格时比逐个 createElement 快一个数量级
+    this.#root.innerHTML = this.#items
+      .map((item, i) => {
+        const key = `${item.s}/${item.n}`;
+        // 在 _ 后插入 <wbr>，长名字优先在词根处折行
+        const label = esc(item.n).replace(/_/g, '_<wbr>');
+        const title = esc(`${item.p} · ${item.w}×${item.h} · ${item.d}s`);
+        return (
+          `<button class="cell" role="option" aria-selected="false" data-key="${esc(key)}" data-name="${esc(item.n)}" ` +
+          `data-path="${esc(item.s)}" title="${title}" style="animation-delay:${Math.min(i, 40) * 5}ms">` +
+          `<span class="cell__box"><span class="thumb"></span></span><span class="cell__name">${label}</span></button>`
+        );
+      })
+      .join('');
+
+    this.#cells = new Map([...this.#root.children].map((cell) => [cell.dataset.key, cell]));
     this.#cells.forEach((cell) => this.#observer.observe(cell.querySelector('.cell__box')));
   }
 
@@ -271,14 +323,16 @@ class Gallery {
     const collectItems = await fetchCollect();
     this.#collected = new Set(collectItems.map((item) => item.n));
     this.#sets[0].count = collectItems.length;
+    this.#sets[0].total = collectItems.length;
     this.#items = [...this.#items.filter((item) => item.s !== 'collect'), ...collectItems];
     this.#index();
 
-    const chip = this.#chips.querySelector('.chip[data-set="collect"] span');
-    if (chip) chip.textContent = String(collectItems.length);
+    this.#renderChips();
 
+    const scroll = this.#sheet.scrollTop;
     this.#renderAll();
-    this.applyFilter();
+    this.applyFilter({ keepScroll: true });
+    this.#restoreScroll(scroll);
   }
 
   setQuery(query) {
@@ -286,7 +340,7 @@ class Gallery {
     this.applyFilter();
   }
 
-  applyFilter() {
+  applyFilter({ keepScroll = false } = {}) {
     const list = this.filtered;
     const visible = new Set(list.map((item) => `${item.s}/${item.n}`));
     this.#cells.forEach((cell, key) => { cell.hidden = !visible.has(key); });
@@ -294,11 +348,11 @@ class Gallery {
     const query = this.#filter.query.trim();
     this.#empty.hidden = list.length > 0;
     this.#empty.textContent =
-      this.#filter.set === 'collect' && !query
+      this.#filter.path === 'collect' && !query
         ? '收藏还是空的：在任意动画上右键 → 收藏'
         : '没有匹配的动画';
 
-    this.#sheet.scrollTop = 0;
+    if (!keepScroll) this.#sheet.scrollTop = 0;
   }
 
   find(name) { return this.#byName.get(name); }
@@ -318,9 +372,9 @@ class Gallery {
     this.#active = key;
 
     if (cell?.hidden) {
-      this.#filter = { set: cell.dataset.set, query: '' };
+      this.#filter = { path: cell.dataset.path, query: '' };
       $('search').value = '';
-      this.setSet(cell.dataset.set);
+      this.goPath(cell.dataset.path);
     }
     if (scroll) cell?.scrollIntoView({ block: 'nearest' });
   }
@@ -847,7 +901,7 @@ function renderSuggest(query) {
       (item, i) => `
       <button class="suggest__item" role="option" data-idx="${i}">
         <span class="suggest__name">${markMatch(item.n, query)}</span>
-        <span class="suggest__meta">${item.s === 'collect' ? '收藏' : item.s} · ${item.w}×${item.h}</span>
+        <span class="suggest__meta">${item.s === 'collect' ? '收藏' : esc(item.s.replace(/\//g, ' › '))} · ${item.w}×${item.h}</span>
       </button>`
     )
     .join('');
@@ -1018,7 +1072,7 @@ async function refreshSets(info = {}) {
   if (performance.now() - lastManualRefresh < 2000) return; // 自己刚删过，别重复提示
   const added = gallery.sets.filter((set) => !before.has(set.id));
   if (added.length) {
-    toast(`发现新分集：${added.map((set) => `${set.label}（${set.count}）`).join('、')}`);
+    toast(`发现新分集：${added.map((set) => `${set.label}（${set.total}）`).join('、')}`);
   } else if (info.total) {
     toast(`索引已更新：${info.sets?.length ?? '-'} 组 / ${info.total} 个`);
   }
