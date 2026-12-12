@@ -4,14 +4,14 @@
  * 入口: /main/  ·  静态根: 项目根（这样 /main 里的页面能取到 ../demo）
  *
  * API（纯静态托管没有，前端会自动降级）：
- *   POST /api/collect  { path }  复制一份到 main/collect/
- *   GET  /api/collect            列出 main/collect/ 下的动画
+ *   POST /api/collect  { path }  复制一份到收藏目录
+ *   GET  /api/collect            列出收藏目录下的动画
  *   POST /api/copy     { path }  把文件放进 Windows 剪贴板（可直接 Ctrl+V 粘贴）
  *
  * 用法: node main/server.mjs [--open] [端口]
  */
 import { createServer } from 'node:http';
-import { createReadStream, statSync, watch } from 'node:fs';
+import { createReadStream, existsSync, statSync, watch } from 'node:fs';
 import { copyFile, mkdir, readdir, readFile, unlink, stat as statFile } from 'node:fs/promises';
 import { exec, execFile } from 'node:child_process';
 import { basename, extname, join, normalize, sep } from 'node:path';
@@ -19,11 +19,12 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { buildIndex } from './tools/build-manifest.mjs';
 import { extOf, imageSize, isImage } from './lib/image-size.mjs';
+import { loadConfig } from './lib/config.mjs';
 import { banner, info, ok, warn, fail, dim } from './lib/logger.mjs';
 
 const root = normalize(fileURLToPath(new URL('..', import.meta.url))).replace(/[\\/]+$/, ''); // 项目根（去掉尾部分隔符）
-const collectDir = join(root, 'main', 'collect');
-const demoDir = join(root, 'demo');
+const config = loadConfig(root);
+const { demoDir, collectDir } = config;
 const sseClients = new Set();
 const args = process.argv.slice(2);
 const open = args.includes('--open');
@@ -75,12 +76,27 @@ async function readPayload(req, res) {
   }
 }
 
-/** 把相对路径安全地解析成项目内的绝对路径 */
-function resolveInside(raw, prefixes) {
+/** 逻辑根 → 真实目录；前端只认识 demo/ 与 collect/ 这两个前缀 */
+const ROOTS = { demo: demoDir, collect: collectDir };
+
+/** 静态服务里的两个虚拟挂载点，顺序无关，前缀不重叠 */
+const MOUNTS = [
+  ['/demo/', demoDir],
+  ['/collect/', collectDir],
+];
+
+/** 把 demo/x.json、collect/y.png 这类逻辑路径安全地落到磁盘上 */
+function resolveInside(raw) {
   const rel = String(raw || '').replace(/\\/g, '/');
-  if (!prefixes.some((p) => rel.startsWith(p)) || rel.includes('..') || !MEDIA_EXT.test(rel)) return null;
-  const full = normalize(join(root, rel));
-  return full.startsWith(root + sep) ? full : null;
+  if (!rel || rel.includes('..')) return null;
+
+  const cut = rel.indexOf('/');
+  const base = ROOTS[rel.slice(0, cut)];
+  const inside = rel.slice(cut + 1);
+  if (!base || !inside || !MEDIA_EXT.test(inside)) return null;
+
+  const full = normalize(join(base, inside));
+  return full.startsWith(base + sep) ? full : null;
 }
 
 /** POST /api/collect —— 复制一份到 main/collect/ */
@@ -88,7 +104,7 @@ async function handleCollect(req, res) {
   const payload = await readPayload(req, res);
   if (!payload) return;
 
-  const source = resolveInside(payload.path, ['demo/']);
+  const source = resolveInside(payload.path);
   if (!source) return json(res, 400, { error: 'invalid path' });
 
   try {
@@ -100,8 +116,8 @@ async function handleCollect(req, res) {
   const name = basename(source);
   await mkdir(collectDir, { recursive: true });
   await copyFile(source, join(collectDir, name));
-  ok(`收藏 ${payload.path} → main/collect/${name}`);
-  return json(res, 200, { ok: true, name, path: `main/collect/${name}` });
+  ok(`收藏 ${payload.path} → ${dim(join(collectDir, name))}`);
+  return json(res, 200, { ok: true, name, path: `collect/${name}` });
 }
 
 /** GET /api/collect —— 收藏列表（带元信息，前端直接渲染） */
@@ -110,7 +126,7 @@ async function handleCollectList(res) {
   try {
     files = await readdir(collectDir);
   } catch {
-    return json(res, 200, { count: 0, items: [] });
+    return json(res, 200, { count: 0, items: [], root: collectDir });
   }
 
   const items = [];
@@ -143,7 +159,7 @@ async function handleCollectList(res) {
   }
 
   items.sort((a, b) => a.n.localeCompare(b.n));
-  return json(res, 200, { count: items.length, items });
+  return json(res, 200, { count: items.length, items, root: collectDir });
 }
 
 /** POST /api/copy —— 把文件放进 Windows 剪贴板（CF_HDROP，可直接粘贴到资源管理器） */
@@ -151,7 +167,7 @@ async function handleCopyFile(req, res) {
   const payload = await readPayload(req, res);
   if (!payload) return;
 
-  const source = resolveInside(payload.path, ['demo/', 'main/collect/']);
+  const source = resolveInside(payload.path);
   if (!source) return json(res, 400, { error: 'invalid path' });
 
   try {
@@ -200,7 +216,7 @@ async function handleUncollect(req, res) {
   const payload = await readPayload(req, res);
   if (!payload) return;
 
-  const target = resolveInside(payload.path, ['main/collect/']);
+  const target = resolveInside(payload.path);
   if (!target) return json(res, 400, { error: 'invalid path' });
 
   try {
@@ -225,7 +241,7 @@ async function handleDelete(req, res) {
   const deleted = [];
   const failed = [];
   for (const raw of list) {
-    const target = resolveInside(raw, ['demo/', 'main/collect/']);
+    const target = resolveInside(raw);
     if (!target) {
       failed.push({ path: raw, error: 'invalid path' });
       continue;
@@ -273,7 +289,7 @@ async function rebuildIndex(reason) {
   }
   building = true;
   try {
-    const result = await buildIndex({ log: false });
+    const result = await buildIndex({ log: false, demoDir });
     if (result.signature !== lastSignature) {
       lastSignature = result.signature;
       info(`索引重建 ${result.sets.filter((set) => !set.parent).length} 组 / ${result.sets.length} 分集 / ${result.total} 个 · ${reason}`);
@@ -376,8 +392,17 @@ const server = createServer(async (req, res) => {
 
   if (pathname === '/' || pathname === '/main') return redirect(res, '/main/');
 
-  let file = normalize(join(root, pathname));
-  if (!file.startsWith(root + sep)) return plain(res, 403, 'Forbidden');
+  // /demo/* 与 /collect/* 是虚拟挂载点，实际目录由 lottie.config.json 决定，可能在仓库外
+  const mount = MOUNTS.find(([prefix]) => pathname.startsWith(prefix));
+  let file;
+  if (mount) {
+    const [prefix, dir] = mount;
+    file = normalize(join(dir, pathname.slice(prefix.length)));
+    if (!file.startsWith(dir + sep)) return plain(res, 403, 'Forbidden');
+  } else {
+    file = normalize(join(root, pathname));
+    if (!file.startsWith(root + sep)) return plain(res, 403, 'Forbidden');
+  }
 
   let stat;
   try {
@@ -435,9 +460,16 @@ server.on('error', (err) => {
 server.listen(port, () => {
   banner('Lottie Preview', [
     `${dim('地址')}  ${url}`,
-    `${dim('资源')}  ${root}`,
+    `${dim('素材')}  ${demoDir}${config.custom.demo ? dim('  ← lottie.config.json') : dim('  (默认)')}`,
+    `${dim('收藏')}  ${collectDir}${config.custom.collect ? dim('  ← lottie.config.json') : dim('  (默认)')}`,
     `${dim('停止')}  Ctrl+C`,
   ]);
+
+  if (config.error) warn(config.error);
+  if (!existsSync(demoDir)) warn(`素材目录不存在：${demoDir}`);
+
+  // 收藏目录可以以后才建，先建出来，页面一打开就是可用的
+  mkdir(collectDir, { recursive: true }).catch((err) => warn(`收藏目录创建失败：${err.message}`));
 
   watchDemo();
   rebuildIndex('start');

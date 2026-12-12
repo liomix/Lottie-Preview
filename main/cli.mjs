@@ -17,14 +17,16 @@ import { createConnection } from 'node:net';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
 import { buildIndex } from './tools/build-manifest.mjs';
+import { loadConfig } from './lib/config.mjs';
 import { accent, green, dim, info, ok, warn, fail, visibleLength } from './lib/logger.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
+const config = loadConfig(root);
+const DEMO_DIR = config.demoDir;
+const COLLECT_DIR = config.collectDir;
 const PORT = 4173;
 const URL_APP = `http://localhost:${PORT}/main/`;
-const DEMO_DIR = join(root, 'demo');
-const COLLECT_DIR = join(root, 'main', 'collect');
 const BIN_DIR = join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'LottiePreview', 'bin');
 const LP_CMD = join(BIN_DIR, 'lp.cmd');
 
@@ -279,12 +281,21 @@ function broadcastEnv() {
 }
 
 async function rebuild() {
-  const info2 = await buildIndex({ log: false });
-  ok(`索引重建完成：${info2.sets.filter((set) => !set.parent).length} 组 / ${info2.total} 个`);
+  if (config.error) warn(config.error);
+  const result = await buildIndex({ log: false, demoDir: DEMO_DIR });
+  ok(`索引重建完成：${result.sets.filter((set) => !set.parent).length} 组 / ${result.total} 个`);
 }
 
-function openFolder(target) {
-  const full = join(root, target);
+/** 目录可能还没建（收藏夹第一次用），先建再打开 */
+function openFolder(full, { create = false } = {}) {
+  if (create && !existsSync(full)) {
+    try {
+      mkdirSync(full, { recursive: true });
+    } catch (err) {
+      warn(`目录创建失败：${err.message}`);
+      return;
+    }
+  }
   if (!existsSync(full)) {
     warn(`目录不存在：${full}`);
     return;
@@ -299,9 +310,9 @@ function openFolder(target) {
 const items = [
   { label: '启动预览服务', hint: '启动服务并打开浏览器', run: startServer },
   { label: '注册 lp 快捷指令', hint: '之后任意终端输入 lp 即可', run: registerShortcut },
-  { label: '重建动画索引', hint: '扫描 demo/ 下的文件夹', run: rebuild },
-  { label: '打开 demo 文件夹', run: () => openFolder('demo') },
-  { label: '打开收藏夹', run: () => openFolder('main/collect') },
+  { label: '重建动画索引', hint: '扫描素材目录下的文件夹', run: rebuild },
+  { label: '打开素材文件夹', run: () => openFolder(DEMO_DIR) },
+  { label: '打开收藏夹', run: () => openFolder(COLLECT_DIR, { create: true }) },
   { label: '退出', run: null },
 ];
 
@@ -472,7 +483,10 @@ if (has('--start')) {
 } else if (has('--status')) {
   const up = await isPortBusy();
   const { sets, total } = readCounts();
+  if (config.error) warn(config.error);
   info(`服务 ${up ? '运行中' : '未启动'} ${up ? dim(URL_APP) : ''}`);
+  info(`素材 ${dim(DEMO_DIR)}${config.custom.demo ? dim('  ← lottie.config.json') : dim('  (默认)')}`);
+  info(`收藏 ${dim(COLLECT_DIR)}${config.custom.collect ? dim('  ← lottie.config.json') : dim('  (默认)')}`);
   info(`动画 ${sets} 组 / ${total} 个`);
   registered = await detectRegistered();
   if (!registered) info('快捷 lp 未注册（菜单里可以注册）');

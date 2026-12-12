@@ -17,11 +17,17 @@ const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
 const esc = (value) => String(value).replace(/[&<>"']/g, (c) => ESCAPES[c]);
 /** 索引里的 x 是后缀，老索引没有就按 json 认 */
 const fileOf = (item) => `${item.n}.${item.x || 'json'}`;
+/** 拼磁盘上的绝对路径：root 是 Windows 风格就用反斜杠 */
+const absolute = (root, rel) => {
+  if (!root) return rel;
+  const sep = root.includes('\\') ? '\\' : '/';
+  return root.replace(/[\\/]+$/, '') + sep + rel.split('/').filter(Boolean).join(sep);
+};
 /** 一格的身份：集 + 完整文件名（同名不同后缀也能区分） */
 const keyOf = (item) => `${item.s}/${fileOf(item)}`;
-const DEMO_ROOT = '../demo';
+const DEMO_ROOT = '/demo'; // 服务端虚拟挂载点，真实目录由 lottie.config.json 决定
 const SETS_URL = `${DEMO_ROOT}/manifest.json`;
-const COLLECT_BASE = 'collect'; // 相对 /main/，实际就是 main/collect
+const COLLECT_BASE = '/collect';
 const COLLECT_API = '/api/collect';
 const COPY_API = '/api/copy';
 const MAX_CELLS = 64;
@@ -62,11 +68,13 @@ async function fetchCollect() {
     const res = await fetch(COLLECT_API, { cache: 'no-store' });
     if (!res.ok) return [];
     const data = await res.json();
+    const root = data.root || '';
     return (data.items || []).map((item) => ({
       ...item,
       s: 'collect',
       base: COLLECT_BASE,
-      p: `main/collect/${fileOf(item)}`,
+      p: `collect/${fileOf(item)}`,
+      ap: absolute(root, fileOf(item)),
     }));
   } catch {
     return [];
@@ -159,10 +167,12 @@ class Gallery {
       total: set.total ?? set.count ?? 0,
     }));
 
+    const root = index.root || '';
     const demoItems = (index.items || []).map((item) => ({
       ...item,
       base: `${DEMO_ROOT}/${item.s}`,
       p: `demo/${item.s}/${fileOf(item)}`,
+      ap: absolute(root, `${item.s}/${fileOf(item)}`),
     }));
 
     const collectItems = await fetchCollect();
@@ -675,7 +685,7 @@ function loadDemo(key, { scroll = true } = {}) {
   pendingKey = key;
   loader.loadUrl(`${item.base}/${fileOf(item)}`, {
     name: item.n,
-    source: item.p,
+    source: item.ap || item.p,
     bytes: item.b,
     kind: item.t,
   });
@@ -726,7 +736,7 @@ controls.addEventListener('fit', layout);
 
 $('meta-path').addEventListener('click', () => {
   const item = gallery.findByKey(currentKey);
-  if (item) copyText(item.p);
+  if (item) copyText(item.ap || item.p);
 });
 
 async function copyText(text) {
@@ -798,7 +808,7 @@ menu.addEventListener('click', async (e) => {
   if (btn.dataset.act === 'delete') askDelete([item]);
 });
 
-/** 收藏：服务端把文件复制到 main/collect/ */
+/** 收藏：服务端把文件复制到收藏目录 */
 async function collect(item) {
   try {
     const res = await fetch(COLLECT_API, {
@@ -815,7 +825,7 @@ async function collect(item) {
   }
 }
 
-/** 取消收藏：删掉 main/collect/ 里的那份 */
+/** 取消收藏：删掉收藏目录里的那份 */
 async function uncollect(item) {
   try {
     const res = await fetch('/api/uncollect', {
@@ -845,7 +855,7 @@ function askDelete(items) {
   $('confirm-name').textContent =
     names.length > 8 ? `${names.slice(0, 8).join('、')} 等 ${names.length} 个` : names.join('、');
   $('confirm-path').hidden = !one;
-  if (one) $('confirm-path').textContent = items[0].p;
+  if (one) $('confirm-path').textContent = items[0].ap || items[0].p;
   $('confirm-hint').textContent = one
     ? '会从磁盘上直接删除，无法撤销。'
     : `会从磁盘上直接删除这 ${items.length} 个文件，无法撤销。`;
@@ -1269,10 +1279,10 @@ async function probeServer() {
 
 async function showServerNotice() {
   $('gallery-empty').hidden = false;
-  $('gallery-empty').textContent = '没有读到 demo 动画集 · 请用本地服务器打开';
+  $('gallery-empty').textContent = '没有读到素材索引 · 请用本地服务器打开';
   $('empty').hidden = false;
   $('empty').innerHTML = `
-    <p>demo 动画集索引没加载出来。<br>
+    <p>素材索引没加载出来。<br>
       请在项目根目录运行 <code>node main/server.mjs</code>，或双击 <code>start.bat</code>，
       再访问 <code>http://localhost:4173/main/</code>。</p>
     <div class="empty__actions" id="empty-actions">
