@@ -4,12 +4,12 @@
  *
  *   node main/cli.mjs               打开菜单
  *   node main/cli.mjs --start       直接启动服务
- *   node main/cli.mjs --register    注册 lp 快捷指令
+ *   node main/cli.mjs --register    注册 lte 快捷指令
  *   node main/cli.mjs --rebuild     重建索引
  *   node main/cli.mjs --status      查看状态
  */
 import { spawn, execFile } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,7 +28,7 @@ const COLLECT_DIR = config.collectDir;
 const PORT = 4173;
 const URL_APP = `http://localhost:${PORT}/main/`;
 const BIN_DIR = join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'LottiePreview', 'bin');
-const LP_CMD = join(BIN_DIR, 'lp.cmd');
+const LTE_CMD = join(BIN_DIR, 'lte.cmd');
 
 const execFileAsync = promisify(execFile);
 const argv = process.argv.slice(2);
@@ -66,9 +66,9 @@ const compatDir = () => join(process.env.LOCALAPPDATA || '', 'Microsoft', 'Windo
 const inCurrentPath = () => (process.env.PATH || '').toLowerCase().includes(BIN_DIR.toLowerCase());
 const compatInPath = () => (process.env.PATH || '').toLowerCase().includes(compatDir().toLowerCase());
 
-/** lp 是否已注册：文件在，且用户 PATH（持久值）包含所在目录 */
+/** lte 是否已注册：文件在，且用户 PATH（持久值）包含所在目录 */
 async function detectRegistered() {
-  if (!existsSync(LP_CMD)) return false;
+  if (!existsSync(LTE_CMD)) return false;
   if ((process.env.PATH || '').toLowerCase().includes(BIN_DIR.toLowerCase())) return true;
   try {
     const { stdout } = await execFileAsync(
@@ -93,22 +93,90 @@ function openBrowser(target = URL_APP) {
   execFile(process.platform === 'win32' ? 'cmd' : 'sh', process.platform === 'win32' ? ['/c', cmd] : ['-c', cmd], () => {});
 }
 
-async function startServer() {
-  if (await isPortBusy()) {
-    warn(`服务已在运行 ${dim(URL_APP)}`);
-    openBrowser();
-    info('已为你打开页面');
+/** 正在监听端口的进程号（Windows 用 netstat，其它平台用 lsof） */
+async function listenerPid() {
+  try {
+    if (process.platform === 'win32') {
+      const { stdout } = await execFileAsync('netstat', ['-ano', '-p', 'tcp'], { timeout: 8000 });
+      const line = stdout.split('\n').find((l) => new RegExp(`:${PORT}\\s.*LISTENING`, 'i').test(l));
+      return line ? line.trim().split(/\s+/).pop() : '';
+    }
+    const { stdout } = await execFileAsync('lsof', ['-nP', `-i:${PORT}`, '-sTCP:LISTEN', '-t'], { timeout: 5000 });
+    return stdout.trim().split('\n')[0] || '';
+  } catch {
+    return '';
+  }
+}
+
+async function stopServer() {
+  const pid = await listenerPid();
+  if (!pid) {
+    info('服务没在跑，不用停');
     return;
   }
 
+  if (process.platform === 'win32') {
+    await execFileAsync('taskkill', ['/PID', pid, '/T', '/F'], { timeout: 10000 }).catch(() => {});
+  } else {
+    try {
+      process.kill(Number(pid), 'SIGTERM');
+    } catch { /* 已经没了 */ }
+  }
+
+  // 等端口真的释放，别让下一次 lte 撞上"已在运行"
+  for (let i = 0; i < 20; i++) {
+    if (!(await isPortBusy())) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  if (await isPortBusy()) warn(`进程 ${pid} 还占着 ${PORT}，需要手动结束`);
+  else ok(`服务已停止${dim(`（PID ${pid}）`)}`);
+}
+
+async function startServer({ window: asWindow = false } = {}) {
+  if (await isPortBusy()) {
+    const pid = await listenerPid();
+    warn(`服务已在运行 ${dim(URL_APP)}${pid ? dim(`（PID ${pid}）`) : ''}`);
+    openBrowser();
+    info(`已打开页面。要停就关掉 ${accent('Lottie Preview')} 那个窗口（右上角 ×）`);
+    return;
+  }
+
+  const server = join(here, 'server.mjs');
   info('正在启动 Lottie 预览服务…');
-  const child = spawn(process.execPath, [join(here, 'server.mjs'), '--open'], { stdio: 'inherit' });
+
+  // 独立窗口：能看日志，关掉窗口就等于停掉服务 —— 从任意终端 / 快捷方式唤起都一样
+  if (asWindow && process.platform === 'win32') {
+    spawn('cmd', ['/c', `start "Lottie Preview" "${process.execPath}" "${server}" --open`], {
+      detached: true,
+      stdio: 'ignore',
+      windowsVerbatimArguments: true,
+    }).unref();
+
+    for (let i = 0; i < 48; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      if (await isPortBusy()) break;
+    }
+    if (!(await isPortBusy())) {
+      warn('服务窗口没起来，直接在前台跑一次看报错：node main/server.mjs --open');
+      return;
+    }
+    ok('服务在独立窗口里运行，关掉它（右上角 ×）就停了');
+    return;
+  }
+
+  const child = spawn(process.execPath, [server, '--open'], { stdio: 'inherit' });
   child.on('exit', (code) => process.exit(code ?? 0));
 }
 
 /**
- * 往 PowerShell 配置文件里写一个 lp 函数（带标记块，可重复执行）。
- * PowerShell 不会把 PATH 里的 .ps1 当命令搜索，profile 函数才是稳的做法。
+ * 往 PowerShell 配置文件里写一个 lte 函数（带标记块，可重复执行）。
+ *
+ * 为什么叫 lte 不叫 lp：PowerShell 自带别名 `lp → Out-Printer`（AllScope），别名优先级
+ * 高于函数、也高于 PATH 上的同名程序，敲 lp 只会静默打印；而 AllScope 别名又改不动
+ * （Set-Alias 会报「无法从别名删除 AllScope 选项」）。换个没被占用的名字最省事。
+ *
+ * 函数仍然值得写：常驻宿主（Windows Terminal / VS Code）里 PATH 还是旧值，
+ * 函数用绝对路径，新开标签页立刻就能用。
  */
 function installProfile() {
   const docs = join(process.env.USERPROFILE || homedir(), 'Documents');
@@ -116,12 +184,12 @@ function installProfile() {
   const ps7Dir = join(docs, 'PowerShell');
   if (existsSync(ps7Dir)) targets.push(join(ps7Dir, 'Microsoft.PowerShell_profile.ps1'));
 
-  const nodeExe = process.execPath.replace(/'/g, "''");
-  const serverPath = join(here, 'server.mjs').replace(/'/g, "''");
+  const lteCmd = LTE_CMD.replace(/'/g, "''");
   const block = [
     '# >>> Lottie Preview >>>',
-    'function lp {',
-    `  & '${nodeExe}' '${serverPath}' --open @args`,
+    `$lteCmd = '${lteCmd}'`,
+    'if (Test-Path $lteCmd) {',
+    '  function global:lte { & $lteCmd @args }',
     '}',
     '# <<< Lottie Preview <<<',
   ].join('\n');
@@ -145,13 +213,13 @@ function installProfile() {
 async function registerShortcut() {
   mkdirSync(BIN_DIR, { recursive: true });
 
-  const server = join(here, 'server.mjs');
-  const serverPosix = server.replace(/\\/g, '/');
+  const cli = join(here, 'cli.mjs');
+  const cliPosix = cli.replace(/\\/g, '/');
 
   // 三种终端都能命中：cmd/PowerShell 走 .cmd，PowerShell 可直接跑 .ps1，Git Bash 走无扩展名脚本。
-  // 每个启动器都先输出一行，避免「跑没跑」都看不出来。
+  // 不带参数 = 起服务（独立窗口 + 打开页面），带参数就原样交给 cli：lte stop / lte status / lte rebuild ...
   writeFileSync(
-    LP_CMD,
+    LTE_CMD,
     [
       '@echo off',
       'setlocal',
@@ -161,11 +229,14 @@ async function registerShortcut() {
       '  pause',
       '  exit /b 1',
       ')',
-      'echo [INFO] Lottie Preview - starting service...',
-      `node "${server}" --open %*`,
+      'if "%~1"=="" (',
+      `  node "${cli}" --start --window`,
+      ') else (',
+      `  node "${cli}" %*`,
+      ')',
       'set "code=%errorlevel%"',
       'if not "%code%"=="0" (',
-      '  echo [ERROR] server exited with code %code%',
+      '  echo [ERROR] exit code %code%',
       '  pause',
       ')',
       '',
@@ -174,20 +245,23 @@ async function registerShortcut() {
   );
 
   writeFileSync(
-    join(BIN_DIR, 'lp.ps1'),
+    join(BIN_DIR, 'lte.ps1'),
     [
       "if (-not (Get-Command node -ErrorAction SilentlyContinue)) {",
       "  Write-Host '[ERROR] Node.js not found in PATH. Install Node 20+ first.'",
       '  exit 1',
       '}',
-      "Write-Host '[INFO] Lottie Preview - starting service...'",
-      `node "${server}" --open @args`,
+      'if ($args.Count -eq 0) {',
+      `  node "${cli}" --start --window`,
+      '} else {',
+      `  node "${cli}" @args`,
+      '}',
       '',
     ].join('\n'),
     'utf8'
   );
 
-  const sh = join(BIN_DIR, 'lp');
+  const sh = join(BIN_DIR, 'lte');
   writeFileSync(
     sh,
     [
@@ -196,8 +270,11 @@ async function registerShortcut() {
       '  echo "[ERROR] Node.js not found in PATH"',
       '  exit 1',
       'fi',
-      'echo "[INFO] Lottie Preview - starting service..."',
-      `exec node "${serverPosix}" --open "$@"`,
+      'if [ "$#" -eq 0 ]; then',
+      `  exec node "${cliPosix}" --start --window`,
+      'else',
+      `  exec node "${cliPosix}" "$@"`,
+      'fi',
       '',
     ].join('\n'),
     'utf8'
@@ -214,18 +291,25 @@ async function registerShortcut() {
   const compatDir = join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps');
   if (existsSync(compatDir)) {
     try {
-      copyFileSync(LP_CMD, join(compatDir, 'lp.cmd'));
-      copyFileSync(sh, join(compatDir, 'lp'));
-      chmodSync(join(compatDir, 'lp'), 0o755);
+      copyFileSync(LTE_CMD, join(compatDir, 'lte.cmd'));
+      copyFileSync(sh, join(compatDir, 'lte'));
+      chmodSync(join(compatDir, 'lte'), 0o755);
       info(`已在 ${dim(compatDir)} 放一份（该目录本来就在 PATH 里，旧终端也认）`);
     } catch {
       warn('系统兜底目录不可写，已跳过（不影响 PATH 方式）');
     }
   }
 
+  // 清掉旧名字留下的启动器，免得 `where lp` 还指着一堆死文件
+  for (const stale of [join(BIN_DIR, 'lp'), join(BIN_DIR, 'lp.cmd'), join(BIN_DIR, 'lp.ps1'), join(compatDir, 'lp'), join(compatDir, 'lp.cmd')]) {
+    try {
+      if (existsSync(stale)) unlinkSync(stale);
+    } catch { /* 被占用就算了 */ }
+  }
+
   registered = await detectRegistered();
   if (registered) {
-    ok('lp 已经在用户 PATH 里');
+    ok('lte 已经在用户 PATH 里');
   } else {
     const script = [
       '$dir = $env:LP_BIN',
@@ -245,7 +329,7 @@ async function registerShortcut() {
         { env: { ...process.env, LP_BIN: BIN_DIR }, timeout: 15000, windowsHide: true }
       );
       registered = true;
-      ok(stdout.includes('added') ? '已加入用户 PATH' : 'lp 已存在于用户 PATH');
+      ok(stdout.includes('added') ? '已加入用户 PATH' : 'lte 已存在于用户 PATH');
     } catch (err) {
       warn(`自动写入 PATH 失败：${String(err.message).split('\n')[0]}`);
       info(`请手动把 ${dim(BIN_DIR)} 加入 PATH`);
@@ -257,10 +341,10 @@ async function registerShortcut() {
   process.env.PATH = `${process.env.PATH};${BIN_DIR}`;
 
   if (inCurrentPath() || compatInPath()) {
-    info(`现在就能用：直接输入 ${accent('lp')}`);
+    info(`现在就能用：直接输入 ${accent('lte')}`);
   } else {
-    info(`当前终端连兜底目录都不在 PATH 里，先跑一次：${dim(`"${LP_CMD}"`)}`);
-    info('或者关掉这个窗口，重新开一个终端再输入 lp');
+    info(`当前终端连兜底目录都不在 PATH 里，先跑一次：${dim(`"${LTE_CMD}"`)}`);
+    info('或者关掉这个窗口，重新开一个终端再输入 lte');
   }
 }
 
@@ -308,8 +392,8 @@ function openFolder(full, { create = false } = {}) {
 /* ── 菜单 ─────────────────────────────────────────────────────── */
 
 const items = [
-  { label: '启动预览服务', hint: '启动服务并打开浏览器', run: startServer },
-  { label: '注册 lp 快捷指令', hint: '之后任意终端输入 lp 即可', run: registerShortcut },
+  { label: '启动预览服务', hint: '独立窗口跑服务，关窗口即停止', run: () => startServer({ window: true }) },
+  { label: '注册 lte 快捷指令', hint: '之后任意终端输入 lte 即可', run: registerShortcut },
   { label: '重建动画索引', hint: '扫描素材目录下的文件夹', run: rebuild },
   { label: '打开素材文件夹', run: () => openFolder(DEMO_DIR) },
   { label: '打开收藏夹', run: () => openFolder(COLLECT_DIR, { create: true }) },
@@ -340,9 +424,9 @@ function frame() {
   lines.push(`  ${dim('服务')}  ${status}`);
   lines.push(`  ${dim('动画')}  ${counts.sets} 组 · ${counts.total} 个`);
   lines.push(`  ${dim('快捷')}  ${
-    !registered ? dim('lp 未注册')
-    : (inCurrentPath() || compatInPath()) ? green('lp 已注册')
-    : `${green('lp 已注册')} ${dim('（当前终端需要重开）')}`
+    !registered ? dim('lte 未注册')
+    : (inCurrentPath() || compatInPath()) ? green('lte 已注册')
+    : `${green('lte 已注册')} ${dim('（当前终端需要重开）')}`
   }`);
   lines.push(`  ${rule}`);
 
@@ -474,29 +558,38 @@ async function menu() {
 
 /* ── 命令行入口 ───────────────────────────────────────────────── */
 
-if (has('--start')) {
-  await startServer();
+// 参数既认 --flag，也认裸词：lte stop / lte start / lte status
+const word = argv.find((a) => !a.startsWith('-'));
+
+if (has('--stop') || word === 'stop') {
+  await stopServer();
+} else if (has('--restart') || word === 'restart') {
+  await stopServer();
+  await startServer({ window: has('--window') });
+} else if (has('--start') || word === 'start') {
+  await startServer({ window: has('--window') });
 } else if (has('--register')) {
   await registerShortcut();
-} else if (has('--rebuild')) {
+} else if (has('--rebuild') || word === 'rebuild') {
   await rebuild();
-} else if (has('--status')) {
+} else if (has('--status') || word === 'status') {
   const up = await isPortBusy();
   const { sets, total } = readCounts();
   if (config.error) warn(config.error);
   info(`服务 ${up ? '运行中' : '未启动'} ${up ? dim(URL_APP) : ''}`);
+  if (up) info(`停止：关掉 ${accent('Lottie Preview')} 窗口（右上角 ×）`);
   info(`素材 ${dim(DEMO_DIR)}${config.custom.demo ? dim('  ← lottie.config.json') : dim('  (默认)')}`);
   info(`收藏 ${dim(COLLECT_DIR)}${config.custom.collect ? dim('  ← lottie.config.json') : dim('  (默认)')}`);
   info(`动画 ${sets} 组 / ${total} 个`);
   registered = await detectRegistered();
-  if (!registered) info('快捷 lp 未注册（菜单里可以注册）');
-  else if (inCurrentPath() || compatInPath()) info('快捷 lp 已注册，直接输入 lp 可用');
-  else warn('快捷 lp 已注册，但当前终端 PATH 里没有它：新开终端，或直接运行 lp.cmd');
+  if (!registered) info('快捷 lte 未注册（菜单里可以注册）');
+  else if (inCurrentPath() || compatInPath()) info('快捷 lte 已注册，直接输入 lte 可用');
+  else warn('快捷 lte 已注册，但当前终端 PATH 里没有它：新开终端，或直接运行 lte.cmd');
 } else if (has('--doctor')) {
-  const files = ['lp', 'lp.cmd', 'lp.ps1'].map((f) => [f, existsSync(join(BIN_DIR, f))]);
+  const files = ['lte', 'lte.cmd', 'lte.ps1'].map((f) => [f, existsSync(join(BIN_DIR, f))]);
   info(`目录 ${dim(BIN_DIR)}`);
   const compat = join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps');
-  const compatOk = existsSync(join(compat, 'lp.cmd'));
+  const compatOk = existsSync(join(compat, 'lte.cmd'));
   info(`兜底目录 ${dim(compat)} ${compatOk ? dim('已放一份') : dim('未放')}`);
   for (const [name, okFile] of files) {
     if (okFile) ok(`启动器 ${name} 存在`);
@@ -506,25 +599,33 @@ if (has('--start')) {
   if (registered) ok('用户 PATH 已包含该目录');
   else warn('用户 PATH 未包含该目录，运行 --register');
 
-  if (inCurrentPath()) ok('当前终端可以直接输入 lp');
+  if (inCurrentPath()) ok('当前终端可以直接输入 lte');
   else if (compatInPath()) {
-    ok('当前终端的 PATH 是旧值，但兜底目录在里面，lp 依然可用');
+    ok('当前终端的 PATH 是旧值，但兜底目录在里面，lte 依然可用');
     info('新开的终端会自动使用正式目录，效果一样');
   } else {
     warn('当前终端既没有新目录，也没有兜底目录');
-    info(`立刻可用：${dim(`"${LP_CMD}"`)}`);
-    info('或者新开一个终端再输入 lp');
+    info(`立刻可用：${dim(`"${LTE_CMD}"`)}`);
+    info('或者新开一个终端再输入 lte');
   }
 } else if (has('--help') || has('-h')) {
   console.log(`
   Lottie Preview CLI
 
     node main/cli.mjs              打开菜单
-    node main/cli.mjs --start      启动服务
-    node main/cli.mjs --register   注册 lp 快捷指令
+    node main/cli.mjs --start      启动服务（前台）
+    node main/cli.mjs --start --window   在独立窗口里启动服务
+    node main/cli.mjs --stop       停止服务
+    node main/cli.mjs --restart    重启服务
+    node main/cli.mjs --register   注册 lte 快捷指令
     node main/cli.mjs --rebuild    重建索引
     node main/cli.mjs --status     查看状态
-    node main/cli.mjs --doctor     诊断 lp 快捷指令
+    node main/cli.mjs --doctor     诊断 lte 快捷指令
+
+  装了快捷指令之后：
+    lte            起服务（独立窗口）+ 打开页面
+    lte stop       停止服务
+    lte status     看状态
 `);
 } else {
   await menu();

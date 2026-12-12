@@ -39,10 +39,10 @@
   ────────────────────────────────────────────────────
   服务  未启动
   动画  5 组 · 2067 个
-  快捷  lp 未注册
+  快捷  lte 未注册
   ────────────────────────────────────────────────────
   ❯ 1  启动预览服务      启动服务并打开浏览器
-    2  注册 lp 快捷指令  之后任意终端输入 lp 即可
+    2  注册 lte 快捷指令  之后任意终端输入 lte 即可
     3  重建动画索引      扫描素材目录下的文件夹
     4  打开素材文件夹
     5  打开收藏夹
@@ -56,10 +56,10 @@
 ```bash
 node main/cli.mjs                # 菜单
 node main/cli.mjs --start        # 启动服务并打开浏览器
-node main/cli.mjs --register     # 注册 lp 快捷指令
+node main/cli.mjs --register     # 注册 lte 快捷指令
 node main/cli.mjs --rebuild      # 重建索引
 node main/cli.mjs --status       # 查看状态
-node main/cli.mjs --doctor       # 诊断 lp 快捷指令
+node main/cli.mjs --doctor       # 诊断 lte 快捷指令
 
 node main/server.mjs --open      # 只要服务，不要菜单
 node main/server.mjs 8080        # 换端口
@@ -67,26 +67,32 @@ node main/server.mjs 8080        # 换端口
 
 启动后浏览器会自动打开。所有动画、索引和代码都在本地，断网也能用。
 
-### 用 lp 一键启动
+### 用 lte 一键启动
 
-菜单里选「注册 lp 快捷指令」后，会在 `%LOCALAPPDATA%\LottiePreview\bin` 写三个启动器，并把该目录加入**用户 PATH**（无需管理员权限）：
+菜单里选「注册 lte 快捷指令」后，会在 `%LOCALAPPDATA%\LottiePreview\bin` 写三个启动器，并把该目录加入**用户 PATH**（无需管理员权限）：
 
 | 文件 | 适用于 |
 | --- | --- |
-| `lp.cmd` | cmd、PowerShell |
-| `lp.ps1` | PowerShell 显式调用 |
-| `lp` | Git Bash 等 POSIX shell |
+| `lte.cmd` | cmd、PowerShell |
+| `lte.ps1` | PowerShell 显式调用 |
+| `lte` | Git Bash 等 POSIX shell |
 
-之后直接输入 `lp` 即可启动服务并打开页面；服务已在运行时不会重复启动，只打开页面。
+之后直接输入 `lte`：**服务跑在一个标题为 `Lottie Preview` 的独立窗口里**（日志都在那儿），浏览器自动打开页面。
 
-这里还有一个兜底：同样的启动器会再放一份到 `%LOCALAPPDATA%\Microsoft\WindowsApps`。这个目录本来就在几乎所有终端的 PATH 里，所以**即使当前窗口是注册之前开的，`lp` 也能立刻用**。
+不想用了，**点那个窗口右上角的 ×** 就停了——窗口关掉等于服务停掉。窗口不小心关了还想停残留，再用 `lte stop`；`lte status` 看服务在不在。
 
-PATH 只在进程创建时复制一次。Windows Terminal、VS Code、cmder 这类常驻宿主，新开一个标签页仍然是宿主的旧环境块，只有宿主进程本身重启后才会拿到新值——这就是「明明是新开终端却找不到 lp」的常见原因。判断方法：
+服务已在运行时再敲 `lte` 不会重复启动，只会把页面重新打开，并提示当前进程号。
+
+> 为什么不叫 `lp`：PowerShell 自带别名 `lp → Out-Printer`，而且带 `AllScope`（优先级高于函数，也高于 PATH 上的同名程序），敲 `lp` 只会静默打印、什么都不显示；这个别名还改不动（`Set-Alias` 会报「无法从别名删除 AllScope 选项」）。换一个不冲突的名字最省事，`lte` 在 cmd / PowerShell / Git Bash 里都干净。
+
+这里还有一个兜底：同样的启动器会再放一份到 `%LOCALAPPDATA%\Microsoft\WindowsApps`。这个目录本来就在几乎所有终端的 PATH 里，所以**即使当前窗口是注册之前开的，`lte` 也能立刻用**。
+
+PATH 只在进程创建时复制一次。Windows Terminal、VS Code、cmder 这类常驻宿主，新开一个标签页仍然是宿主的旧环境块，只有宿主进程本身重启后才会拿到新值——这就是「明明是新开终端却找不到 lte」的常见原因。判断方法：
 
 ```bash
-where lp        # cmd
-Get-Command lp  # PowerShell
-command -v lp   # Git Bash
+where lte        # cmd
+Get-Command lte  # PowerShell
+command -v lte   # Git Bash
 ```
 
 有输出说明 PATH 已经对了；没有就说明这个窗口的环境是旧的，直接跑一次诊断：
@@ -170,7 +176,7 @@ node main/cli.mjs --doctor
 - 🧭 **可回退的路由**：`pushState` 打开弹窗，浏览器后退直接回网格
 - 📡 **自动收录**：监听素材目录，拖进来的动画集自动登记并实时推送到页面
 - ⚙️ **目录可配**：`lottie.config.json` 指向任意磁盘路径，素材不必搬进仓库
-- ⌨️ **启动菜单**：方向键选择启动服务、注册 `lp`、重建索引；日志统一 `[INFO]` 格式并带颜色
+- ⌨️ **启动菜单**：方向键选择启动服务、注册 `lte`、重建索引；日志统一 `[INFO]` 格式并带颜色
 
 ## 📁 目录结构
 

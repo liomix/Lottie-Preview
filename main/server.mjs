@@ -509,7 +509,8 @@ server.listen(port, () => {
     `${dim('地址')}  ${url}`,
     `${dim('素材')}  ${demoDir}${config.custom.demo ? dim('  ← lottie.config.json') : dim('  (默认)')}`,
     `${dim('收藏')}  ${collectDir}${config.custom.collect ? dim('  ← lottie.config.json') : dim('  (默认)')}`,
-    `${dim('停止')}  Ctrl+C`,
+    `${dim('进程')}  ${process.pid}`,
+    `${dim('停止')}  关掉这个窗口（右上角 ×）`,
   ]);
 
   if (config.error) warn(config.error);
@@ -523,3 +524,29 @@ server.listen(port, () => {
 
   if (open) openBrowser();
 });
+
+/**
+ * 优雅退出：Ctrl+C / 关窗口 / taskkill 都走这里，先把连接和 SSE 收干净再退。
+ * 再按一次 Ctrl+C 直接硬退，别让用户对着不动的窗口干等。
+ */
+let closing = false;
+function shutdown(how) {
+  if (closing) process.exit(0);
+  closing = true;
+  warn(`正在停止（${how}）…`);
+  try {
+    server.close();
+  } catch { /* 已经关了 */ }
+  for (const client of sseClients) {
+    try {
+      client.end();
+    } catch { /* 已经断了 */ }
+  }
+  setTimeout(() => process.exit(0), 200).unref();
+}
+
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK']) {
+  process.on(signal, () => shutdown(signal));
+}
+process.on('SIGHUP', () => shutdown('窗口关闭'));
+
