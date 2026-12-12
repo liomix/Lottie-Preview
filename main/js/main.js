@@ -81,7 +81,6 @@ class Gallery {
   #collected = new Set();
   #byKey = new Map();
   #byName = new Map();
-  #byId = new Map();
   #cells = new Map();
   #playing = new Map();
   #pending = [];
@@ -192,7 +191,6 @@ class Gallery {
   #commit({ demoSets, demoItems, collectItems }) {
     this.#collected = new Set(collectItems.map((item) => item.n));
     this.#sets = [{ id: 'collect', label: '收藏', parent: '', count: collectItems.length, total: collectItems.length }, ...demoSets];
-    this.#byId = new Map(this.#sets.map((set) => [set.id, set]));
     this.#items = [...demoItems, ...collectItems];
     this.#index();
     $('library-count').textContent = String(this.#items.length);
@@ -255,7 +253,7 @@ class Gallery {
     return `<button class="chip${on ? ' is-on' : ''}" data-path="${esc(id)}" role="tab" aria-selected="${on}">${esc(label)}<span>${total}</span></button>`;
   }
 
-  /** 一级一行；当前路径每有一层带子集的父级，就再补一行（首格是「全部」） */
+  /** 一级一行；当前路径每多一层带子集的父级，就再补一行（父级自己那格就是「全部」） */
   #renderChips() {
     const path = this.#filter.path;
     const chain = path === 'collect' ? ['collect'] : path.split('/');
@@ -267,13 +265,11 @@ class Gallery {
     ];
 
     for (let i = 0; i < chain.length; i++) {
-      const id = chain.slice(0, i + 1).join('/');
-      const kids = this.#children(id);
+      const kids = this.#children(chain.slice(0, i + 1).join('/'));
       if (!kids.length) break;
-
-      const active = chain[i + 1] ? chain.slice(0, i + 2).join('/') : id;
-      const total = this.#byId.get(id)?.total ?? 0;
-      rows.push([this.#chip({ id, label: '全部', total }, active), ...kids.map((set) => this.#chip(set, active))].join(''));
+      // 停在父级时，子行不高亮任何一格 —— 父级那格已经是整棵子树
+      const active = chain[i + 1] ? chain.slice(0, i + 2).join('/') : '';
+      rows.push(kids.map((set) => this.#chip(set, active)).join(''));
     }
 
     this.#chips.innerHTML = rows
@@ -296,10 +292,10 @@ class Gallery {
         const key = `${item.s}/${item.n}`;
         // 在 _ 后插入 <wbr>，长名字优先在词根处折行
         const label = esc(item.n).replace(/_/g, '_<wbr>');
-        const title = esc(`${item.p} · ${item.w}×${item.h} · ${item.d}s`);
+        const marked = this.#collected.has(item.n) ? ' is-collected' : '';
         return (
-          `<button class="cell" role="option" aria-selected="false" data-key="${esc(key)}" data-name="${esc(item.n)}" ` +
-          `data-path="${esc(item.s)}" title="${title}" style="animation-delay:${Math.min(i, 40) * 5}ms">` +
+          `<button class="cell${marked}" role="option" aria-selected="false" data-key="${esc(key)}" ` +
+          `data-path="${esc(item.s)}" style="animation-delay:${Math.min(i, 40) * 5}ms">` +
           `<span class="cell__box"><span class="thumb"></span></span><span class="cell__name">${label}</span></button>`
         );
       })
@@ -806,8 +802,16 @@ async function removeItem(item) {
   }
 }
 
-/** 复制：把文件放进系统剪贴板（Windows 的「复制文件」），失败则退回另存 */
-async function copyFile(item) {
+/** 复制：把文件放进系统剪贴板（Windows 的「复制文件」），失败时按需退回另存 */
+async function copyFile(item, { fallback = true } = {}) {
+  const bail = async () => {
+    if (!fallback) {
+      toast('复制失败：需要 node main/server.mjs 启动', 'error');
+      return;
+    }
+    await saveFile(item);
+  };
+
   try {
     const res = await fetch(COPY_API, {
       method: 'POST',
@@ -823,11 +827,28 @@ async function copyFile(item) {
       const data = await res.json().catch(() => ({}));
       if (data.error) console.warn('剪贴板接口:', data.error, data.detail || '');
     }
-    await saveFile(item);
+    await bail();
   } catch {
-    await saveFile(item);
+    await bail();
   }
 }
+
+/** 鼠标停在格子上时 Ctrl+C 就是右键的「复制」：走同一个接口，把文件本身放进剪贴板 */
+document.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+  if (e.key.toLowerCase() !== 'c') return;
+  if (!modal.hidden) return; // 弹窗里留给系统复制文本
+  if (!(e.target instanceof HTMLElement) || e.target.matches('input, select, textarea') || e.target.isContentEditable) return;
+  if (String(getSelection() || '').trim()) return; // 有选中文字就别抢
+
+  const cell = document.querySelector('.cell:hover');
+  if (!cell) return;
+  const item = gallery.findByKey(cell.dataset.key);
+  if (!item) return;
+
+  e.preventDefault();
+  copyFile(item, { fallback: false }); // 按键不该弹保存对话框，失败就直说
+});
 
 /** 没有服务端剪贴板时的退路：保存对话框 / 下载 */
 async function saveFile(item) {
